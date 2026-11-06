@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <cstdint>
 
 namespace crossfeed {
@@ -15,8 +16,12 @@ struct ConfigState {
     float center_trim_db = -1.5f;
     float shadow_hz = 3000.0f;
     bool advanced_effects = true;
+    bool limiter = false;
+    bool legacy_voicing = true;
     std::string backend = "auto";
     std::string target_sink = "auto";
+    std::string alsa_in_device = "default";
+    std::vector<std::string> excluded_apps; // Max 32; kept out of crossfeed.
     uint32_t sample_rate = 48000;
     uint32_t buffer_frames = 256;
 };

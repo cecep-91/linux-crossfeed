@@ -24,39 +24,87 @@ with (root / "lock").open("a") as lock:
     args = sys.argv[1:]
     command = Path(sys.argv[0]).name
     state["calls"].append([command] + args)
-    outputs = ["crossfeed:monitor_FL", "crossfeed:monitor_FR", "crossfeed-dsp:out_FL", "crossfeed-dsp:out_FR", "player:out_FL", "player:out_FR"]
-    inputs = ["crossfeed:playback_FL", "crossfeed:playback_FR", "crossfeed-dsp:in_FL", "crossfeed-dsp:in_FR"]
+    FIXED_OUT = ["crossfeed:monitor_FL", "crossfeed:monitor_FR", "crossfeed-dsp:out_FL",
+                 "crossfeed-dsp:out_FR", "player:out_FL", "player:out_FR"]
+    FIXED_IN = ["crossfeed:playback_FL", "crossfeed:playback_FR", "crossfeed-dsp:in_FL", "crossfeed-dsp:in_FR"]
+    outputs = set(FIXED_OUT)
+    inputs = set(FIXED_IN)
     for sink, ports in state["sinks"].items():
-        inputs.extend(sink + ":" + port for port in ports)
-    links = [link for link in state["links"] if link[0] in outputs and link[1] in inputs]
+        for port in ports:
+            outputs.add(sink + ":" + port)
+            inputs.add(sink + ":" + port)
     code = 0
-    if command == "pw-link":
-        if args == ["-i"]:
-            state["discoveries"] += 1
-            if state.get("discovery_failure"): code = 1
-            else: print("\n".join(inputs))
-        elif args == ["-l"]:
-            if state.get("graph_failure"): code = 1
-            else:
-                for port in sorted(set(outputs + inputs)):
-                    print(port)
-                    for source, target in links:
-                        if source == port: print("  |-> " + target)
-                        if target == port: print("  |<- " + source)
-        elif args[:1] == ["-d"]:
+    if command == "pw-dump":
+        state["discoveries"] += 1
+        if state.get("graph_failure") or state.get("discovery_failure"):
+            code = 1
+        elif state.get("fixture"):
+            print(Path(state["fixture"]).read_text())
+        else:
+            dump = []
+            nodes = {}
+            ports_by_name = {}
+            def emit_node(name):
+                if name not in nodes:
+                    media = "Audio/DSP" if name == "crossfeed-dsp" else "Audio/Sink"
+                    nodes[name] = len(nodes) + 100
+                    dump.append({"id": nodes[name], "type": "PipeWire:Interface:Node",
+                                 "info": {"props": {"node.name": name, "media.class": media}}})
+                return nodes[name]
+            def emit_port(node_name, port_name, direction):
+                emit_node(node_name)
+                pid = len(ports_by_name) + 500
+                ports_by_name[(node_name, port_name)] = pid
+                dump.append({"id": pid, "type": "PipeWire:Interface:Port",
+                             "info": {"props": {"node.id": nodes[node_name], "port.name": port_name,
+                                                "port.direction": direction}}})
+            for p in ("playback_FL", "playback_FR"): emit_port("crossfeed", p, "in")
+            for p in ("monitor_FL", "monitor_FR"): emit_port("crossfeed", p, "out")
+            for p in ("in_FL", "in_FR"): emit_port("crossfeed-dsp", p, "in")
+            for p in ("out_FL", "out_FR"): emit_port("crossfeed-dsp", p, "out")
+            for p in ("out_FL", "out_FR"): emit_port("player", p, "out")
+            for sink, ps in state["sinks"].items():
+                for p in ps: emit_port(sink, p, "in")  # Real device sinks consume playback ports.
+            for source, target in [l for l in state["links"] if l[0] in outputs and l[1] in inputs]:
+                sn, sp = source.rsplit(":", 1)
+                tn, tp = target.rsplit(":", 1)
+                dump.append({"id": len(dump) + 900, "type": "PipeWire:Interface:Link",
+                             "info": {"output-node-id": nodes[sn], "output-port-id": ports_by_name[(sn, sp)],
+                                      "input-node-id": nodes[tn], "input-port-id": ports_by_name[(tn, tp)]}})
+            dump.append({"id": 990, "type": "PipeWire:Interface:Metadata",
+                         "info": {"metadata": [{"key": "default.audio.sink",
+                                                "value": {"name": state["default"]}}]}})
+            print(json.dumps(dump))
+    elif command == "pw-link":
+        if args[:1] == ["-d"]:
             link = args[1:]
-            if link in links: links.remove(link)
+            if link in state["links"]: state["links"].remove(link)
             else: code = 1
         elif len(args) == 2:
             if args[0] not in outputs or args[1] not in inputs: code = 1
             elif state.get("fail_destination") == args[1]:
                 state.pop("fail_destination")
                 code = 1
-            elif args in links: code = 1 # Match EEXIST; healthy routes must be observed, not recreated.
-            else: links.append(args)
+            elif args in state["links"]: code = 1  # Match EEXIST; healthy routes must be observed, not recreated.
+            else: state["links"].append(args)
         else: raise AssertionError(args)
     elif command == "pactl":
-        if args == ["info"]: print("Default Sink: " + state["default"])
+        if args == ["-f", "json", "list", "sink-inputs"]:
+            print(json.dumps([{"index": e[0], "sink": e[1],
+                               "properties": {"application.name": e[2], "node.name": e[2]}}
+                              for e in state["sink_inputs"]]))
+        elif args[:1] == ["move-sink-input"]:
+            target = 99 if args[2] == "crossfeed" else None
+            if target is None:
+                for index, name in enumerate(state["sinks"]):
+                    if name == args[2]:
+                        target = index
+                        break
+            if target is not None:
+                for e in state["sink_inputs"]:
+                    if str(e[0]) == args[1]:
+                        e[1] = target
+                        break
         elif args[:1] == ["set-default-sink"]: state["default"] = args[1]
         elif args == ["list", "short", "sinks"]:
             print("99\tcrossfeed\tfake\tfloat32le 2ch 48000Hz\tRUNNING")
@@ -65,10 +113,11 @@ with (root / "lock").open("a") as lock:
         elif args[:1] == ["move-sink-input"]: pass
         else: raise AssertionError(args)
     else: raise AssertionError(command)
-    state["links"] = links
+    state["links"] = [link for link in state["links"] if link[0] in outputs and link[1] in inputs]
     (root / "state.json").write_text(json.dumps(state))
     sys.exit(code)
 '''
+
 STEREO = ["playback_FL", "playback_FR"]
 SPEAKER = "analog.speaker"
 DAC = "usb.dac"
@@ -77,7 +126,8 @@ DAC = "usb.dac"
 class Graph:
     def __init__(self, root):
         self.root = root
-        self.write(sinks={SPEAKER: STEREO, DAC: STEREO}, default=DAC, links=[], calls=[], discoveries=0)
+        self.write(sinks={SPEAKER: STEREO, DAC: STEREO}, default=DAC, links=[], calls=[], discoveries=0,
+                   sink_inputs=[[100, 0, "Firefox"], [101, 0, "mpv"]])
 
     def write(self, **changes):
         with (self.root / "lock").open("a") as lock:
@@ -105,7 +155,7 @@ def session(loop=False):
         graph = Graph(root)
         commands = root / "commands"
         commands.mkdir()
-        for name in ("pactl", "pw-link"):
+        for name in ("pactl", "pw-link", "pw-dump"):
             path = commands / name
             path.write_text(f"#!{sys.executable}\n" + STUB)
             path.chmod(0o755)
@@ -140,10 +190,26 @@ def ready(command, sink):
     assert result[1:3] == ["ready", sink], result
 
 
+def default_set_count(state):
+    return sum(1 for call in state["calls"] if call[:2] == ["pactl", "set-default-sink"])
+
+
 with session() as (graph, command):
     ready(command, DAC)
     assert graph.linked(DAC)
     for _ in range(16): ready(command, DAC)
+    # A user moving the system default is an opt-out, never something to claw back.
+    baseline = default_set_count(graph.read())
+    graph.write(default=SPEAKER)  # Same sinks and links; only the default moves.
+    result = command()
+    assert result[1:3] == ["user_default", DAC], result
+    assert graph.linked(DAC)
+    for _ in range(4):
+        assert command()[1] == "user_default"
+    assert default_set_count(graph.read()) == baseline  # No re-set, ever.
+    graph.write(default="crossfeed")  # The opt-out clears when crossfeed returns.
+    ready(command, DAC)
+    assert default_set_count(graph.read()) == baseline
     graph.write(sinks={SPEAKER: STEREO}, default=SPEAKER)
     ready(command, SPEAKER)
     # A remembered DAC wins over the temporary physical default on return.
@@ -220,13 +286,55 @@ with session() as (graph, command):
     assert graph.linked(SPEAKER) and not graph.linked(DAC)
     ready(command, DAC)
     assert not graph.linked(SPEAKER)
-    # A transient physical default is not a new explicit Crossfeed selection.
+    # Moving the default away is an opt-out, not a re-target: DAC stays served,
+    # the default is never clawed back, and the state says so.
     graph.write(default=SPEAKER)
-    ready(command, DAC)
+    result = command()
+    assert result[1:3] == ["user_default", DAC], result
     command("TARGET " + SPEAKER)
     for _ in range(4): ready(command, SPEAKER)
     command("TARGET auto")
+    # Without clawing the default back, auto now follows the user's chosen
+    # default instead of resurrecting the previous DAC.
+    ready(command, SPEAKER)
+
+
+# Per-application exclusions: a check in the exclusion list never moves into
+# crossfeed, and an excluded input already inside is returned to the target.
+with session() as (graph, command):
+    command("EXCLUDE Firefox")
+    ready(command, DAC)  # Activation: mpv moves in, Firefox does not.
+    state = graph.read()
+    firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
+    mpv = next(e for e in state["sink_inputs"] if e[2] == "mpv")
+    cf_index = 99  # The stub lists crossfeed at index 99.
+    dac_index = next(i for i, n in enumerate(state["sinks"]) if n == DAC)
+    assert firefox[1] != cf_index, firefox  # Never moved in.
+    assert mpv[1] == cf_index, mpv          # Unrelated app processed.
+    # Pre-move Firefox onto crossfeed manually; the next pass releases it.
+    firefox[1] = cf_index
+    graph.write(sink_inputs=state["sink_inputs"])
+    command("STEP")
+    state = graph.read()
+    firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
+    assert firefox[1] == dac_index, firefox  # Released back to the target.
+    command("INCLUDE Firefox")
+    command("STEP")
+    state = graph.read()
+    firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
+    assert firefox[1] == cf_index, firefox  # Included again on the next pass.
+
+# A checked-in pw-dump fixture must drive the real parser end to end, and a
+# steady graph must issue exactly one discovery call and nothing else per pass.
+with session() as (graph, command):
+    graph.write(fixture=str(Path(__file__).resolve().parent / "fixtures" / "pw-dump.json"))
     ready(command, DAC)
+    assert graph.linked(DAC)
+    graph.write(fixture="")  # Live dumps from here; the fixture world is frozen.
+    marker = len(graph.read()["calls"])
+    for _ in range(5): ready(command, DAC)
+    fresh = graph.read()["calls"][marker:]
+    assert all(call == ["pw-dump"] for call in fresh), fresh  # No redundant mutations.
 
 # Run the actual background loop beyond the old saturated stable counter.
 # This specifically prevents a regression to polling only at stable_count % 4.

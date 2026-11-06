@@ -1,5 +1,7 @@
 #include "config.hpp"
 #include "dsp.hpp"
+#include "protocol.hpp"
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -37,11 +39,20 @@ static void ensure_dir(const std::string& path) {
     mkdir(path.c_str(), 0755);
 }
 
-static std::string trim(const std::string& str) {
-    size_t first = str.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return "";
-    size_t last = str.find_last_not_of(" \t\r\n");
-    return str.substr(first, (last - first + 1));
+// Accepts the routing port-name alphabet (see is_valid_port_name in
+// pipewire_backend.cpp) plus commas for ALSA device names such as
+// hw:Loopback,1,1. Quotes, backslashes, and control characters are rejected
+// so saved JSON can never be corrupted. Duplicated here so config stays
+// linkable without PipeWire headers.
+static bool safe_config_string(const std::string& value) {
+    if (value.empty() || value.length() > 256) return false;
+    for (char c : value) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\' || std::iscntrl(u)) return false;
+        if (!std::isalnum(u) && c != '_' && c != '-' && c != '.' && c != ':' && c != ',' && c != ' ')
+            return false;
+    }
+    return true;
 }
 
 bool Config::load_state(ConfigState& state) {
@@ -55,130 +66,62 @@ bool Config::load_state(ConfigState& state) {
     buffer << file.rdbuf();
     std::string content = buffer.str();
 
-    // Simple robust JSON extractor for our key/value pairs
-    auto extract_val = [&](const std::string& key) -> std::string {
-        std::string search = "\"" + key + "\"";
-        size_t pos = content.find(search);
-        if (pos == std::string::npos) return "";
-        pos = content.find(':', pos + search.length());
-        if (pos == std::string::npos) return "";
-        size_t start = pos + 1;
-        while (start < content.size() && (content[start] == ' ' || content[start] == '\t' || content[start] == '\r' || content[start] == '\n')) {
-            start++;
-        }
-        if (start >= content.size()) return "";
-        if (content[start] == '\"') {
-            size_t end = content.find('\"', start + 1);
-            if (end == std::string::npos) return "";
-            return content.substr(start + 1, end - start - 1);
-        } else {
-            size_t end = content.find_first_of(",}\r\n", start);
-            if (end == std::string::npos) end = content.size();
-            return trim(content.substr(start, end - start));
+    // One strict parse; absent or wrong-typed fields keep their defaults.
+    protocol::Json doc;
+    if (!protocol::parse(content, doc) || doc.type != protocol::Json::Type::Object) return true;
+
+    state.enabled = doc.flag("enabled", state.enabled);
+
+    if (const protocol::Json* field = doc.find("preamp_db"); field && field->type == protocol::Json::Type::Number) {
+        const float value = static_cast<float>(field->number);
+        if (std::isfinite(value)) state.preamp_db = std::clamp(value, -24.0f, 12.0f);
+    }
+    const auto float_field = [&](const char* key, float& target) {
+        if (const protocol::Json* field = doc.find(key); field && field->type == protocol::Json::Type::Number) {
+            const float value = static_cast<float>(field->number);
+            if (std::isfinite(value)) target = value;
         }
     };
+    float_field("level_db", state.level_db);
+    float_field("freq_hz", state.freq_hz);
+    float_field("delay_us", state.delay_us);
+    float_field("phase_apf_hz", state.phase_apf_hz);
+    float_field("center_trim_db", state.center_trim_db);
+    float_field("shadow_hz", state.shadow_hz);
 
-    std::string val;
-    val = extract_val("enabled");
-    if (!val.empty()) {
-        state.enabled = (val == "true" || val == "1");
+    state.advanced_effects = doc.flag("advanced_effects", state.advanced_effects);
+    state.limiter = doc.flag("limiter", state.limiter);
+    state.legacy_voicing = doc.flag("legacy_voicing", state.legacy_voicing);
+
+    if (const std::string value = doc.text("backend", ""); !value.empty()) state.backend = value;
+    if (const std::string value = doc.text("target_sink", ""); !value.empty()) state.target_sink = value;
+    if (const std::string value = doc.text("alsa_in_device", ""); !value.empty()) state.alsa_in_device = value;
+    state.excluded_apps.clear();
+    if (const protocol::Json* apps = doc.find("excluded_apps"); apps && apps->type == protocol::Json::Type::Array) {
+        for (const auto& entry : apps->array) {
+            if (entry.type != protocol::Json::Type::String || entry.string.empty()) continue;
+            if (state.excluded_apps.size() >= 32) break;
+            if (safe_config_string(entry.string) &&
+                std::find(state.excluded_apps.begin(), state.excluded_apps.end(), entry.string) ==
+                    state.excluded_apps.end())
+                state.excluded_apps.push_back(entry.string);
+        }
     }
 
-    val = extract_val("preamp_db");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const float value = std::stof(val, &end);
-            if (end == val.size() && std::isfinite(value)) state.preamp_db = std::clamp(value, -24.0f, 12.0f);
-        } catch (...) {}
+    const auto uint_field = [&](const char* key, uint32_t& target, uint32_t limit) {
+        if (const protocol::Json* field = doc.find(key); field && field->type == protocol::Json::Type::Number) {
+            const double value = field->number;
+            if (value >= 1 && value <= limit && value == static_cast<double>(static_cast<uint32_t>(value)))
+                target = static_cast<uint32_t>(value);
+        }
+    };
+    if (const protocol::Json* field = doc.find("sample_rate"); field && field->type == protocol::Json::Type::Number) {
+        const double value = field->number;
+        if (value >= 1 && CrossfeedDSP::valid_sample_rate(static_cast<float>(value)) &&
+            value == static_cast<double>(static_cast<uint32_t>(value)))
+            state.sample_rate = static_cast<uint32_t>(value);
     }
-
-    val = extract_val("level_db");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const float value = std::stof(val, &end);
-            if (end == val.size() && std::isfinite(value)) state.level_db = value;
-        } catch (...) {}
-    }
-
-    val = extract_val("freq_hz");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const float value = std::stof(val, &end);
-            if (end == val.size() && std::isfinite(value)) state.freq_hz = value;
-        } catch (...) {}
-    }
-
-    val = extract_val("delay_us");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const float value = std::stof(val, &end);
-            if (end == val.size() && std::isfinite(value)) state.delay_us = value;
-        } catch (...) {}
-    }
-
-    val = extract_val("phase_apf_hz");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const float value = std::stof(val, &end);
-            if (end == val.size() && std::isfinite(value)) state.phase_apf_hz = value;
-        } catch (...) {}
-    }
-
-    val = extract_val("center_trim_db");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const float value = std::stof(val, &end);
-            if (end == val.size() && std::isfinite(value)) state.center_trim_db = value;
-        } catch (...) {}
-    }
-
-    val = extract_val("shadow_hz");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const float value = std::stof(val, &end);
-            if (end == val.size() && std::isfinite(value)) state.shadow_hz = value;
-        } catch (...) {}
-    }
-
-    val = extract_val("advanced_effects");
-    if (!val.empty()) {
-        state.advanced_effects = (val == "true" || val == "1");
-    }
-
-    val = extract_val("backend");
-    if (!val.empty()) {
-        state.backend = val;
-    }
-
-    val = extract_val("target_sink");
-    if (!val.empty()) {
-        state.target_sink = val;
-    }
-
-    val = extract_val("sample_rate");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const unsigned long value = std::stoul(val, &end);
-            if (val.front() != '-' && end == val.size() && CrossfeedDSP::valid_sample_rate(static_cast<float>(value))) state.sample_rate = static_cast<uint32_t>(value);
-        } catch (...) {}
-    }
-
-    val = extract_val("buffer_frames");
-    if (!val.empty()) {
-        try {
-            size_t end = 0;
-            const unsigned long value = std::stoul(val, &end);
-            if (val.front() != '-' && end == val.size() && value >= 1 && value <= 65536) state.buffer_frames = static_cast<uint32_t>(value);
-        } catch (...) {}
-    }
+    uint_field("buffer_frames", state.buffer_frames, 65536);
 
     return true;
 }
@@ -193,6 +136,19 @@ bool Config::save_state(const ConfigState& state) {
         return false;
     }
 
+    // Reject malformed device/backend strings by falling back to defaults, so
+    // one bad value can never corrupt the saved state for every other field.
+    const std::string backend = safe_config_string(state.backend) ? state.backend : "auto";
+    const std::string target_sink = safe_config_string(state.target_sink) ? state.target_sink : "auto";
+    const std::string alsa_in = safe_config_string(state.alsa_in_device) ? state.alsa_in_device : "default";
+    std::string excluded_json = "[";
+    for (size_t i = 0; i < state.excluded_apps.size() && i < 32; ++i) {
+        if (!safe_config_string(state.excluded_apps[i])) continue;
+        if (excluded_json.size() > 1) excluded_json += ",";
+        excluded_json += "\"" + protocol::escape(state.excluded_apps[i]) + "\"";
+    }
+    excluded_json += "]";
+
     file << "{\n"
          << "  \"enabled\": " << (state.enabled ? "true" : "false") << ",\n"
          << "  \"preamp_db\": " << state.preamp_db << ",\n"
@@ -203,8 +159,12 @@ bool Config::save_state(const ConfigState& state) {
          << "  \"center_trim_db\": " << state.center_trim_db << ",\n"
          << "  \"shadow_hz\": " << state.shadow_hz << ",\n"
          << "  \"advanced_effects\": " << (state.advanced_effects ? "true" : "false") << ",\n"
-         << "  \"backend\": \"" << state.backend << "\",\n"
-         << "  \"target_sink\": \"" << state.target_sink << "\",\n"
+         << "  \"limiter\": " << (state.limiter ? "true" : "false") << ",\n"
+         << "  \"legacy_voicing\": " << (state.legacy_voicing ? "true" : "false") << ",\n"
+         << "  \"backend\": \"" << backend << "\",\n"
+         << "  \"target_sink\": \"" << target_sink << "\",\n"
+         << "  \"alsa_in_device\": \"" << alsa_in << "\",\n"
+         << "  \"excluded_apps\": " << excluded_json << ",\n"
          << "  \"sample_rate\": " << state.sample_rate << ",\n"
          << "  \"buffer_frames\": " << state.buffer_frames << "\n"
          << "}\n";

@@ -1,7 +1,9 @@
 #include "dsp.hpp"
 #include "config.hpp"
+#include <fstream>
 #include "presets.hpp"
 #include "audio_math.hpp"
+#include "alsa_backend.hpp"
 #include <limits>
 #include <array>
 
@@ -721,30 +723,182 @@ static void test_denormal_scope() {
     for (float x : out) assert(!is_invalid_float(x));
 }
 
-static void test_soft_knee_limiter() {
-    std::cout << "[TEST] Soft-knee limiter ceiling and transparency...\n";
-    CrossfeedDSP dsp;
-    assert(dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, true, true, true));
-    assert(dsp.get_limiter());
-    std::array<float, 512> in, out;
+static void test_lookahead_limiter() {
+    std::cout << "[TEST] Stereo-linked lookahead limiter ceiling and transparency...\n";
+    const float ceiling = LIMITER_CEILING_LINEAR;
 
-    // Transparent below knee threshold T = 0.95
-    in.fill(0.70f);
-    dsp.process_interleaved(in.data(), out.data(), 256);
-    for (int i = 20; i < 256; ++i) {
-        assert(std::abs(out[2*i]) < 0.95f);
+    // (a) A 0 dBFS sine pushed +12 dB by preamp is held at the -0.1 dBFS ceiling.
+    {
+        CrossfeedDSP dsp;
+        assert(dsp.set_all_params(48000.0f, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f,
+                                  false, false, true));
+        assert(dsp.get_limiter());
+        dsp.set_preamp_db(12.0f);
+        constexpr size_t BLOCK = 256, BLOCKS = 480; // ~2.5 s
+        std::vector<float> in(BLOCK * 2), out(BLOCK * 2);
+        float peak = 0.0f;
+        for (size_t b = 0; b < BLOCKS; ++b) {
+            for (size_t i = 0; i < BLOCK; ++i) {
+                const float v = std::sin(2.0f * static_cast<float>(M_PI) * 1000.0f *
+                                         static_cast<float>(b * BLOCK + i) / 48000.0f);
+                in[2 * i] = v;
+                in[2 * i + 1] = v;
+            }
+            dsp.process_interleaved(in.data(), out.data(), BLOCK);
+            if (b < 8) continue; // Skip the lookahead window and first convergence.
+            for (float x : out) peak = std::max(peak, std::abs(x));
+        }
+        assert(peak <= ceiling * 1.0001f);
+        assert(peak > ceiling * 0.98f); // It limits, it does not mute.
+        assert(dsp.get_listening_status().limiter_gain < 0.99f); // Telemetry sees the GR.
     }
 
-    // Limit extreme inputs strictly below 1.0
-    for (float hot : {1.2f, 1.5f, 2.0f, 5.0f, 10.0f}) {
-        in.fill(hot);
-        dsp.process_interleaved(in.data(), out.data(), 256);
-        for (int i = 0; i < 256; ++i) {
-            assert(std::abs(out[2*i]) < 1.0f);
-            assert(std::abs(out[2*i+1]) < 1.0f);
+    // (b) Left-only overdrive: one shared gain, the L/R ratio is preserved.
+    {
+        CrossfeedDSP dsp;
+        assert(dsp.set_all_params(48000.0f, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f,
+                                  false, false, true));
+        dsp.set_preamp_db(6.0f);
+        std::vector<float> in(512), out(512);
+        for (int b = 0; b < 200; ++b) {
+            for (size_t i = 0; i < 256; ++i) {
+                in[2 * i] = 2.0f;
+                in[2 * i + 1] = 0.25f;
+            }
+            dsp.process_interleaved(in.data(), out.data(), 256);
+            if (b < 20) continue;
+            for (size_t i = 0; i < 256; ++i) {
+                assert(std::abs(out[2 * i]) <= ceiling * 1.0001f);
+                assert(std::abs(out[2 * i] * 0.25f - out[2 * i + 1] * 2.0f) < 1e-5f);
+            }
+        }
+        const auto m = dsp.get_listening_status(); // Per-channel telemetry.
+        assert(std::abs(m.in_l - 2.0f) < 1e-4f && std::abs(m.in_r - 0.25f) < 1e-4f);
+        assert(m.out_l >= m.out_r);
+    }
+
+    // (c) Below the threshold the path is bit-transparent (limiter on).
+    // Constants are delay-invariant, so they expose any applied gain exactly.
+    {
+        CrossfeedDSP dsp;
+        assert(dsp.set_all_params(48000.0f, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f,
+                                  false, false, true));
+        std::vector<float> in(512), out(512);
+        for (int b = 0; b < 40; ++b) {
+            for (size_t i = 0; i < 256; ++i) {
+                in[2 * i] = 0.4f;
+                in[2 * i + 1] = -0.4f;
+            }
+            dsp.process_interleaved(in.data(), out.data(), 256);
+            if (b < 4) continue; // One lookahead window.
+            for (size_t i = 0; i < 512; ++i)
+                assert(out[i] == in[i]); // Gain is exactly unity below the ceiling.
         }
     }
 }
+
+static void test_input_nan_recovery() {
+    std::cout << "[TEST] NaN/Inf input sanitization and state recovery...\n";
+    CrossfeedDSP dsp;
+    assert(dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, true, true));
+    constexpr size_t BLOCK = 256;
+    std::vector<float> in(BLOCK * 2), out(BLOCK * 2);
+    auto fill_sine = [&](size_t sample_offset) {
+        for (size_t i = 0; i < BLOCK; ++i) {
+            const float v = 0.5f * std::sin(2.0f * static_cast<float>(M_PI) * 440.0f *
+                static_cast<float>(sample_offset + i) / 48000.0f);
+            in[2 * i] = v;
+            in[2 * i + 1] = v;
+        }
+    };
+
+    // Warm up with valid signal; no invalid-input flag may appear.
+    for (size_t b = 0; b < 8; ++b) {
+        fill_sine(b * BLOCK);
+        dsp.process_interleaved(in.data(), out.data(), BLOCK);
+    }
+    assert(!dsp.get_listening_status().input_invalid);
+
+    // One block carries NaN and +/-Inf frames among valid samples.
+    fill_sine(8 * BLOCK);
+    in[2 * 3] = std::numeric_limits<float>::quiet_NaN();
+    in[2 * 10 + 1] = std::numeric_limits<float>::infinity();
+    in[2 * 20] = -std::numeric_limits<float>::infinity();
+    dsp.process_interleaved(in.data(), out.data(), BLOCK);
+    for (float x : out) assert(!is_nan_or_inf(x));
+    assert(dsp.get_listening_status().input_invalid);
+
+    // All following blocks stay finite and audio processing remains audible.
+    for (size_t b = 9; b < 9 + 190; ++b) {
+        fill_sine(b * BLOCK);
+        dsp.process_interleaved(in.data(), out.data(), BLOCK);
+        for (float x : out) assert(!is_nan_or_inf(x));
+    }
+    float peak = 0.0f;
+    for (float x : out) peak = std::max(peak, std::abs(x));
+    assert(peak > 0.01f);
+    assert(dsp.get_listening_status().input_invalid); // Latched until meters reset.
+
+    // reset_meters clears the latch.
+    dsp.reset_meters();
+    fill_sine(200 * BLOCK);
+    dsp.process_interleaved(in.data(), out.data(), BLOCK);
+    assert(!dsp.get_listening_status().input_invalid);
+
+    // The planar path sanitizes the same way.
+    std::vector<float> l(BLOCK, 0.4f), r(BLOCK, 0.4f), ol(BLOCK), orr(BLOCK);
+    l[7] = std::numeric_limits<float>::quiet_NaN();
+    r[9] = std::numeric_limits<float>::infinity();
+    dsp.process_planar(l.data(), r.data(), ol.data(), orr.data(), BLOCK);
+    for (float x : ol) assert(!is_nan_or_inf(x));
+    for (float x : orr) assert(!is_nan_or_inf(x));
+    assert(dsp.get_listening_status().input_invalid);
+}
+
+static void test_config_fuzz() {
+    std::cout << "[TEST] Malformed state files keep defaults, never throw...\n";
+    char template_path[] = "/tmp/crossfeed-config-fuzz-XXXXXX";
+    assert(mkdtemp(template_path));
+    const std::string tmp_dir(template_path);
+    const char* prev_xdg = std::getenv("XDG_CONFIG_HOME");
+    std::string prev_val = prev_xdg ? prev_xdg : "";
+    setenv("XDG_CONFIG_HOME", tmp_dir.c_str(), 1);
+    fs::path state = fs::path(tmp_dir) / "pipewire-crossfeed" / "state.json";
+    fs::create_directories(state.parent_path());
+
+    const char* cases[] = {
+        "{\"level_db\":-8,\"level_db\":-40,\"freq_hz\":900}",         // duplicate keys
+        "{\"target_sink\":\"broken\"quote\",\"backend\":\"alsa\"}",   // unterminated string
+        "{\"target_sink\":\"a\\\"b\\\"c\"}",                          // embedded quotes (valid JSON, bad name)
+        "{\"level_db\":1e300,\"freq_hz\":-1e300,\"sample_rate\":1e300}",
+        "{\"buffer_frames\":99999999999999999999}",
+        "{ this is not json at all ]",
+        "",
+    };
+    for (const char* text : cases) {
+        std::ofstream out(state);
+        out << text;
+        out.close();
+        ConfigState loaded; // Defaults for anything the file fails to supply.
+        const bool ok = Config::load_state(loaded);
+        assert(ok); // Loading a corrupt file still "loads" (defaults).
+        assert(loaded.level_db <= 0.0f && loaded.level_db >= -30.0f);
+        assert(loaded.freq_hz >= MIN_FREQ_HZ && loaded.freq_hz <= MAX_FREQ_HZ);
+        assert(loaded.sample_rate >= 8000 && loaded.sample_rate <= 192000);
+        assert(loaded.buffer_frames >= 1 && loaded.buffer_frames <= 65536);
+        // Whatever target_sink came through, saving it again must not corrupt.
+        ConfigState next = loaded;
+        next.target_sink = "ok.sink";
+        assert(Config::save_state(next));
+    }
+
+    fs::remove_all(tmp_dir);
+    if (!prev_val.empty()) setenv("XDG_CONFIG_HOME", prev_val.c_str(), 1);
+    else unsetenv("XDG_CONFIG_HOME");
+
+    std::cout << "  PASS: corrupt or hostile state files never throw or escape bounds\n";
+}
+
 
 int main() {
     std::cout << "========================================" << std::endl;
@@ -764,7 +918,65 @@ int main() {
     test_rate_handoff();
     test_smooth_transitions();
     test_denormal_scope();
-    test_soft_knee_limiter();
+    test_lookahead_limiter();
+    test_input_nan_recovery();
+
+    std::cout << "[TEST] ALSA capture/playback rate guard...\n";
+    assert(alsa_rates_match(48000, 48000));
+    assert(alsa_rates_match(44100, 44100));
+    assert(!alsa_rates_match(44100, 48000));
+    assert(!alsa_rates_match(48000, 44100));
+    assert(!alsa_rates_match(0, 0));
+    assert(!alsa_rates_match(48000, 0));
+    assert(!alsa_rates_match(0, 48000));
+    test_config_fuzz();
+
+    std::cout << "[TEST] True-peak and RMS telemetry...\n";
+    {
+        // 0 dBFS sine: TP must stay essentially at the sample peak.
+        CrossfeedDSP dsp;
+        dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, false, false);
+        constexpr size_t B = 256;
+        std::vector<float> in(B * 2), out(B * 2);
+        float tp = 0, rms = 0;
+        for (int block = 0; block < 40; ++block) {
+            for (size_t i = 0; i < B; ++i) {
+                const float v = std::sin(2.0f * float(M_PI) * 997.0f * (block * B + i) / 48000.0f);
+                in[2*i] = v; in[2*i+1] = v;
+            }
+            dsp.process_interleaved(in.data(), out.data(), B);
+            const auto m = dsp.get_listening_status();
+            tp = std::max(tp, m.tp_out);
+            rms = std::max(rms, m.rms_out);
+        }
+        const float tp_db = 20.0f * std::log10(std::max(tp, 1e-9f));
+        assert(tp_db < 0.1f);   // Sine: no significant inter-sample over.
+        // Mono sine at unity (pure bypass): RMS of the stereo pair is
+        // sqrt(mean(l^2+r^2)) = sqrt(2 * 0.5) = 1.0 for amplitude-1 channels.
+        assert(std::abs(rms - 1.0f) < 0.02f);
+    }
+    {
+        // Hard-clipped signal with genuine inter-sample structure must show
+        // TP strictly above the sample peak (Catmull-Rom overshoot).
+        CrossfeedDSP dsp;
+        dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, false, false);
+        constexpr size_t B = 256;
+        std::vector<float> in(B * 2), out(B * 2);
+        float tp = 0, sample_peak = 0;
+        for (int block = 0; block < 40; ++block) {
+            for (size_t i = 0; i < B; ++i) {
+                const float v = std::sin(2.0f * float(M_PI) * 3000.0f * (block * B + i) / 48000.0f);
+                const float clipped = std::clamp(v * 2.0f, -1.0f, 1.0f);
+                in[2*i] = clipped; in[2*i+1] = clipped;
+            }
+            dsp.process_interleaved(in.data(), out.data(), B);
+            const auto m = dsp.get_listening_status();
+            tp = std::max(tp, m.tp_out);
+            sample_peak = std::max(sample_peak, m.out_l);
+        }
+        assert(tp > sample_peak);       // Inter-sample over detected.
+        assert(tp > 0.9f && tp < 1.3f); // Ballpark, not a calibrated reference.
+    }
 
     std::cout << "========================================" << std::endl;
     std::cout << "All DSP and core characterization tests passed!" << std::endl;

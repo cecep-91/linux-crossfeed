@@ -1,6 +1,13 @@
 #include "ipc.hpp"
+#include "protocol.hpp"
 #include "shutdown.hpp"
+#include <atomic>
+#include <thread>
+#include <vector>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <cassert>
+#include <cstring>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -17,8 +24,21 @@ public:
     std::string get_active_target() const override { return "test-sink"; }
     std::string get_requested_target() const override { return requested_target; }
     std::string get_output_state() const override { return "waiting"; }
+    void set_excluded_apps(const std::vector<std::string>& apps) override { excluded = apps; }
+    std::vector<std::pair<std::string, bool>> app_statuses() override {
+        return {{"Firefox", std::find(excluded.begin(), excluded.end(), "Firefox") != excluded.end()},
+                {"mpv", false}};
+    }
+    std::vector<std::string> excluded;
     bool set_target(const std::string& target) override {
         if (target == "invalid") return false;
+        // Mirror the production charset gate (pipewire_backend.cpp) so the
+        // fuzz expectations below match real-backend behavior.
+        for (char c : target) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (!std::isalnum(u) && c != '_' && c != '-' && c != '.' && c != ':' && c != ' ')
+                return false;
+        }
         requested_target = target;
         return true;
     }
@@ -79,6 +99,20 @@ int main() {
     assert(send("SET preamp=nan level=-20").find("error") != std::string::npos);
     assert(send("SET preamp=-6").find("error") == std::string::npos);
     assert(dsp.get_params().preamp_db == -6);
+    assert(send("SET limiter=1").find("error") == std::string::npos);
+    assert(dsp.get_limiter());
+    {
+        const std::string status = send("STATUS");
+        assert(status.find("\"limiter\": true") != std::string::npos);
+        assert(status.find("\"limiting\": 0.00") != std::string::npos);
+    }
+    ConfigState saved_limiter;
+    assert(Config::load_state(saved_limiter) && saved_limiter.limiter);
+    assert(send("PRESET meier").find("error") == std::string::npos);
+    assert(dsp.get_limiter()); // Presets must not silently disable the limiter.
+    assert(send("SET safety=0").find("error") == std::string::npos);
+    assert(!dsp.get_limiter());
+    assert(send("SET limiter=1").find("error") == std::string::npos);
     assert(send("AB A").find("empty_slot") != std::string::npos);
     assert(send("AB STORE A").find("\"slot_a\": true") != std::string::npos);
     send("SET level=-20");
@@ -89,6 +123,120 @@ int main() {
     ConfigState saved;
     assert(Config::load_state(saved) && saved.preamp_db == -6);
     assert(send("METERS RESET").find("error") == std::string::npos);
+    // Protocol handshake and framed commands (after the A/B flow so slot
+    // contents stay untouched by the level edits below).
+    assert(send("HELLO").find("\"proto\":1") != std::string::npos);
+    assert(send("HELLO").find("\"engine\"") != std::string::npos);
+    {
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, socket.c_str(), sizeof(addr.sun_path) - 1);
+        auto dial = [&]() {
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            assert(fd >= 0);
+            assert(connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+            return fd;
+        };
+        auto drain = [&](int fd) {
+            std::string response;
+            char buf[512];
+            ssize_t n;
+            while ((n = read(fd, buf, sizeof(buf) - 1)) > 0) {
+                buf[n] = '\0';
+                response += buf;
+            }
+            close(fd);
+            return response;
+        };
+        // Fragmented arrival of one command line.
+        const int frag = dial();
+        assert(write(frag, "SET level=-1", 12) == 12);
+        usleep(100000);
+        assert(write(frag, "6\n", 2) == 2);
+        const std::string fragmented = drain(frag);
+        assert(fragmented.find("error") == std::string::npos);
+        assert(dsp.get_level_db() == -16.0f);
+        // Oversized command line is rejected outright.
+        const int big = dial();
+        const std::string huge(5000, 'A');
+        assert(write(big, huge.data(), huge.size()) == static_cast<ssize_t>(huge.size()));
+        assert(write(big, "\n", 1) == 1);
+        assert(drain(big).find("bad_request") != std::string::npos);
+    }
+    // A temporary rate-ceiling clamp must not destroy the requested cutoff.
+    dsp.request_sample_rate(8000);
+    assert(dsp.service_sample_rate());
+    assert(send("SET freq=2000").find("error") == std::string::npos);
+    assert(dsp.get_requested_params().freq_hz == 2000.0f);
+    dsp.request_sample_rate(48000);
+    assert(dsp.service_sample_rate());
+    assert(dsp.get_params().freq_hz == 2000.0f);
+    // Fuzz: hostile inputs must produce clean errors, never crashes.
+    assert(send("SET bogus=1").find("unknown_parameter") != std::string::npos);
+    assert(send("SET level=nan").find("invalid_number") != std::string::npos);
+    assert(send("SET level=inf freq=1e999").find("invalid_number") != std::string::npos);
+    assert(send("SET level").find("invalid_parameters") != std::string::npos);
+    assert(send("TARGET a\"; rm -rf /").find("failed_to_set_target") != std::string::npos);
+    assert(send("TARGET $(reboot)").find("failed_to_set_target") != std::string::npos);
+    // Embedded newline: framing takes the first line; the rest is a new
+    // (unknown) command on this connection, not an injected second command.
+    {
+        const int mixed = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(mixed >= 0);
+        struct sockaddr_un mixed_addr {};
+        mixed_addr.sun_family = AF_UNIX;
+        strncpy(mixed_addr.sun_path, socket.c_str(), sizeof(mixed_addr.sun_path) - 1);
+        assert(connect(mixed, reinterpret_cast<struct sockaddr*>(&mixed_addr), sizeof(mixed_addr)) == 0);
+        const std::string payload = "PING\nSTOP\n";
+        assert(write(mixed, payload.data(), payload.size()) == static_cast<ssize_t>(payload.size()));
+        char buf[256] = {0};
+        const ssize_t got = read(mixed, buf, sizeof(buf) - 1);
+        close(mixed);
+        assert(got > 0 && std::string(buf).find("PONG") == 0); // Only the first line ran.
+    }
+    // Ten concurrent clients must all get coherent answers.
+    {
+        std::vector<std::thread> clients;
+        std::atomic<int> healthy{0};
+        for (int client = 0; client < 10; ++client) {
+            clients.emplace_back([&socket, &healthy] {
+                std::string response;
+                if (IpcClient::send_command(socket, "STATUS", response) &&
+                    response.find("\"status\"") != std::string::npos)
+                    healthy.fetch_add(1);
+                if (IpcClient::send_command(socket, "PING", response) && response == "PONG")
+                    healthy.fetch_add(1);
+            });
+        }
+        for (auto& thread : clients) thread.join();
+        assert(healthy.load() == 20);
+    }
+    // Per-application exclusion policy.
+    {
+        const std::string apps = send("APPS");
+        assert(apps.find("Firefox") != std::string::npos && apps.find("mpv") != std::string::npos);
+        assert(send("EXCLUDE Firefox").find("Firefox") != std::string::npos);
+        assert(send("APPS").find("\"excluded\": true") != std::string::npos);
+        assert(send("EXCLUDE bad$name").find("invalid_app_name") != std::string::npos);
+        assert(send("INCLUDE Firefox").find("error") == std::string::npos);
+        assert(send("APPS").find("\"excluded\": false") != std::string::npos);
+        ConfigState saved_apps;
+        assert(Config::load_state(saved_apps) && saved_apps.excluded_apps.empty());
+        assert(send("EXCLUDE mpv").find("mpv") != std::string::npos);
+        assert(Config::load_state(saved_apps) && saved_apps.excluded_apps.size() == 1 &&
+               saved_apps.excluded_apps[0] == "mpv");
+    }
+    {
+        const std::string meters = send("METERS");
+        protocol::Json doc;
+        assert(protocol::parse(meters, doc) && doc.type == protocol::Json::Type::Object);
+        for (const char* key : {"in_l", "in_r", "out_l", "out_r", "hold_in_l", "hold_in_r",
+                                "hold_out_l", "hold_out_r", "clip_in", "clip_out",
+                                "input_invalid", "gr_db"})
+            assert(doc.find(key));
+        assert(!doc.flag("clip_in", true) && !doc.flag("clip_out", true));
+        assert(doc.numeric("gr_db", -1.0) == 0.0);
+    }
     for (int i = 0; i < 4; ++i) assert(send("STOP").find("stopping") != std::string::npos);
     assert(backend.stopped.load());
     server.stop(); // Joins the response thread; no detached callback remains.

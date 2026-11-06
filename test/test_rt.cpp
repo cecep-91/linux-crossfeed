@@ -36,7 +36,12 @@ int main() {
     for (int block = 0; block < 1000; ++block) {
         if (block % 20 == 0) dsp.set_delay_us(block % 40 ? 800.f : 0.f);
         if (block % 100 == 0) dsp.set_enabled(block % 200 == 0);
+        if (block % 50 == 0) dsp.set_limiter(block % 100 != 0); // Toggles warm/on paths.
         if (block % 10 == 1) dsp.service_sample_rate();
+        // Poison frames alternate between the interleaved and planar regions;
+        // sanitization must substitute them without allocating or locking.
+        input[10] = (block % 7 == 3) ? std::nanf("") : .2f;
+        input[300] = (block % 11 == 5) ? HUGE_VALF : .2f;
         in_audio = true;
         if (block % 100 == 0) dsp.request_sample_rate(block % 200 ? 96000 : 48000);
         if (block % 3 == 0) dsp.reset();
@@ -45,6 +50,7 @@ int main() {
         in_audio = false;
     }
     dsp.request_sample_rate(48000); dsp.service_sample_rate();
+    dsp.set_limiter(true);
     for (int block = 0; block < 900; ++block) {
         if (block % 50 == 0) dsp.recall_slot((block / 50) % 2);
         if (block % 50 == 25) dsp.set_enabled(false);
@@ -57,6 +63,7 @@ int main() {
         (void)dsp.get_listening_status();
     }
     assert(dsp.get_listening_status().output_hold > 0);
+    assert(dsp.get_listening_status().input_invalid); // Poisoned frames were detected.
     assert(allocations == 0 && locks == 0);
-    std::cout << "PASS: 1900 audio blocks, including trim/A/B/telemetry/updates/rate fallback/reset, used zero C++ allocations and zero pthread mutex locks.\n";
+    std::cout << "PASS: 1900 audio blocks, including NaN/Inf input, trim/A/B/telemetry/updates/rate fallback/reset, used zero C++ allocations and zero pthread mutex locks.\n";
 }

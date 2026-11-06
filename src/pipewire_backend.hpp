@@ -14,6 +14,7 @@
 namespace crossfeed {
 
 bool is_valid_port_name(const std::string& name);
+struct DumpView; // Defined in the implementation: one pw-dump pass distilled.
 
 struct InterceptedStream {
     std::string out_l;
@@ -34,11 +35,18 @@ public:
     std::string get_requested_target() const override;
     std::string get_output_state() const override;
     uint32_t get_sample_rate() const override { return sample_rate_.load(); }
+    uint32_t get_reported_latency_us() const override { return reported_latency_us_.load(std::memory_order_relaxed); }
     uint32_t get_buffer_frames() const override { return buffer_frames_.load(); }
     bool is_running() const override { return running_.load(); }
 
     std::vector<SinkDevice> list_sinks() override;
     bool set_target(const std::string& target) override;
+
+    // Per-application routing policy (applied on the link thread).
+    void set_excluded_apps(const std::vector<std::string>& apps);
+    std::vector<std::pair<std::string, bool>> app_statuses(); // (name, excluded)
+    long long crossfeed_sink_index();
+    std::set<std::string> excluded_snapshot();
 
     // Called from real-time process callback
     void process_audio(struct spa_io_position *position);
@@ -53,7 +61,7 @@ private:
     };
     using LinkGraph = std::map<std::string, PortLinks>;
     bool service_routing(); // One worker-owned pass; no PipeWire/audio-thread calls.
-    bool reconcile_target(const LinkGraph& graph);
+    bool reconcile_target(const DumpView& view);
     static bool safe_pw_link(const std::string& src, const std::string& dst, bool disconnect = false);
     bool load_null_sink();
     void unload_null_sink();
@@ -68,11 +76,16 @@ private:
     mutable std::mutex request_mutex_;
     std::string requested_target_ = "auto";
     std::string applied_request_;
+    std::set<std::string> excluded_apps_;
     std::string auto_preferred_sink_;
     bool auto_preferred_missing_ = false;
     std::set<std::string> previous_physical_sinks_;
     std::string observed_default_sink_;
-    enum class OutputState { Reconnecting, Ready, Waiting };
+    enum class OutputState { Reconnecting, Ready, Waiting, UserDefault };
+    // Opt-out bookkeeping. Link thread only; published via output_state_.
+    bool user_opt_out_ = false;
+    std::string prev_healthy_default_;
+    std::string prev_healthy_target_;
     std::atomic<OutputState> output_state_{OutputState::Reconnecting};
     std::string active_target_sink_;
     std::string target_playback_fl_;
@@ -82,6 +95,7 @@ private:
     bool own_module_ = false;
 
     std::atomic<uint32_t> sample_rate_{48000};
+    std::atomic<uint32_t> reported_latency_us_{0};
     std::atomic<uint32_t> buffer_frames_{256};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> failed_{false};

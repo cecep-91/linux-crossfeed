@@ -1,6 +1,9 @@
 // Run the production routing worker against fake commands, never a sound server.
 #include "pipewire_backend.hpp"
 #include <iostream>
+#include <algorithm>
+#include <vector>
+#include <string>
 #include <chrono>
 #include <thread>
 
@@ -20,7 +23,18 @@ int main(int argc, char**) {
     while (std::getline(std::cin, command)) {
         if (command == "QUIT") break;
         bool accepted = true;
+        static std::vector<std::string> excluded;
         if (command.compare(0, 7, "TARGET ") == 0) accepted = backend.set_target(command.substr(7));
+        else if (command.compare(0, 8, "EXCLUDE ") == 0) {
+            const std::string name = command.substr(8);
+            excluded.erase(std::remove(excluded.begin(), excluded.end(), name), excluded.end());
+            if (excluded.size() < 32) excluded.push_back(name);
+            backend.set_excluded_apps(excluded);
+        } else if (command.compare(0, 8, "INCLUDE ") == 0) {
+            const std::string name = command.substr(8);
+            excluded.erase(std::remove(excluded.begin(), excluded.end(), name), excluded.end());
+            backend.set_excluded_apps(excluded);
+        }
         else if (command == "STEP" && !loop) crossfeed::PipeWireRoutingTestAccess::step(backend);
         else if (command == "STRESS") {
             std::thread writer([&] {

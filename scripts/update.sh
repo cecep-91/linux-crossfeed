@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/update.sh             # Upgrade to latest version
 #   scripts/update.sh --check     # Check if update is available without installing
-#   scripts/update.sh --json      # Output check results in JSON format
+#   scripts/update.sh --json      # JSON output (combines with --check or an upgrade)
 #   scripts/update.sh --force     # Force reinstall/rebuild of latest version
 set -euo pipefail
 
@@ -27,8 +27,10 @@ if [ -n "$INSTALLED_BIN" ]; then
     # e.g. "pipewire-crossfeed 2.2.0 (standalone)" -> "2.2.0"
     CURRENT_VERSION=$("$INSTALLED_BIN" --version 2>/dev/null | awk '{print $2}' || echo "unknown")
 fi
-if [ "$CURRENT_VERSION" = "unknown" ] && [ -f "$(dirname "$0")/../src/main.cpp" ]; then
-    CURRENT_VERSION=$(grep -m1 'pipewire-crossfeed' "$(dirname "$0")/../src/main.cpp" | sed -E 's/.*pipewire-crossfeed[[:space:]]+([0-9.]+).*/\1/' || echo "unknown")
+# Repo fallback: the version string is generated from the Makefile (the only
+# source; src/version.hpp carries a matching default and --version prints it).
+if [ "$CURRENT_VERSION" = "unknown" ] && [ -f "$(dirname "$0")/../Makefile" ]; then
+    CURRENT_VERSION=$(grep -m1 '^VERSION' "$(dirname "$0")/../Makefile" | sed -E 's/^VERSION[[:space:]]*[:?]+=[[:space:]]*([0-9.]+).*/\1/' || echo "unknown")
 fi
 
 # Detect if running inside a Git repository
@@ -69,6 +71,40 @@ version_is_newer() {
     [ "$(printf '%s\n' "$ver1" "$ver2" | sort -V | tail -n 1)" = "$ver1" ]
 }
 
+# Verify a downloaded tarball against the release's published SHA256SUMS file,
+# which is fetched separately from the tarball download. Prints the verified
+# digest on success; returns nonzero when the digest is missing or differs.
+verify_tarball_sha256() {
+    local tarball_path="$1" tarball_name="$2"
+    local sums_url="https://github.com/${REPO}/releases/download/${LATEST_TAG}/SHA256SUMS"
+    local sums_file="${tarball_path}.sha256sums"
+    local expected actual
+
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        echo "warning: sha256sum not found; cannot verify the download." >&2
+        return 1
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$sums_url" -o "$sums_file" || return 1
+    else
+        wget -q "$sums_url" -O "$sums_file" || return 1
+    fi
+    expected=$(awk -v name="$tarball_name" '$2 == name {print $1}' "$sums_file")
+    if [ -z "$expected" ]; then
+        echo "error: $tarball_name is not listed in the release SHA256SUMS." >&2
+        return 1
+    fi
+    actual=$(sha256sum "$tarball_path" | awk '{print $1}')
+    if [ "$actual" != "$expected" ]; then
+        echo "error: SHA256 mismatch for $tarball_name" >&2
+        echo "  expected: $expected" >&2
+        echo "  actual:   $actual" >&2
+        return 1
+    fi
+    echo "    checksum OK ($actual)"
+    return 0
+}
+
 # Mode parsing
 CHECK_ONLY=0
 JSON_OUTPUT=0
@@ -77,12 +113,12 @@ FORCE_UPDATE=0
 for arg in "$@"; do
     case "$arg" in
         --check) CHECK_ONLY=1 ;;
-        --json) JSON_OUTPUT=1; CHECK_ONLY=1 ;;
+        --json) JSON_OUTPUT=1 ;;
         --force|-f) FORCE_UPDATE=1 ;;
         --help|-h)
             echo "Usage: $0 [--check] [--json] [--force]"
             echo "  --check   Check for updates without installing (exit 0=up-to-date, 10=update available)"
-            echo "  --json    Output check results in JSON format"
+            echo "  --json    Output results as JSON (with --check: report only; alone: a final upgrade result)"
             echo "  --force   Force reinstall or rebuild even if versions match"
             exit 0
             ;;
@@ -126,8 +162,10 @@ if [ "$IS_GIT_REPO" = "1" ]; then
     cd "$PREV_DIR"
 fi
 
-# Handle --json output
-if [ "$JSON_OUTPUT" = "1" ]; then
+# Handle --json --check output. A plain `--json` upgrade keeps going: this
+# report is skipped and a final JSON result is printed at the end, so
+# `crossfeed upgrade --json` still performs the actual installation.
+if [ "$JSON_OUTPUT" = "1" ] && [ "$CHECK_ONLY" = "1" ]; then
     echo "{"
     echo "  \"current\": \"$CURRENT_VERSION\","
     echo "  \"latest\": \"$LATEST_VERSION\","
@@ -180,6 +218,9 @@ echo "Current version: $CURRENT_VERSION"
 echo "Target version:  $LATEST_VERSION ($LATEST_TAG)"
 
 if [ "$HAS_UPDATE" = "0" ] && [ "$FORCE_UPDATE" = "0" ]; then
+    if [ "$JSON_OUTPUT" = "1" ]; then
+        echo "{\"upgraded\":false,\"version\":\"$CURRENT_VERSION\",\"reason\":\"up-to-date\"}"
+    fi
     echo "Crossfeed is already up to date (version $CURRENT_VERSION)."
     echo "Use --force to reinstall or rebuild anyway."
     exit 0
@@ -234,6 +275,18 @@ else
         wget -q "$DOWNLOAD_URL" -O "$TMP_DIR/$TARBALL_NAME"
     fi
 
+    # Verify the tarball against the release's published SHA256SUMS, fetched
+    # independently of the tarball itself. A mismatch aborts before extraction.
+    echo "==> Verifying checksum..."
+    if ! verify_tarball_sha256 "$TMP_DIR/$TARBALL_NAME" "$TARBALL_NAME"; then
+        if [ "$JSON_OUTPUT" = "1" ]; then
+            echo "{\"upgraded\":false,\"error\":\"checksum-mismatch\"}"
+        fi
+        echo "error: Checksum verification failed for $TARBALL_NAME." >&2
+        echo "       The download may be corrupted or tampered with; aborting." >&2
+        exit 1
+    fi
+
     echo "==> Extracting release archive..."
     tar -xzf "$TMP_DIR/$TARBALL_NAME" -C "$TMP_DIR"
 
@@ -266,6 +319,9 @@ elif [ -n "$INSTALLED_BIN" ]; then
     NEW_VERSION=$("$INSTALLED_BIN" --version 2>/dev/null | awk '{print $2}' || echo "unknown")
 fi
 
+if [ "$JSON_OUTPUT" = "1" ]; then
+    echo "{\"upgraded\":true,\"version\":\"$NEW_VERSION\"}"
+fi
 echo "=================================================="
 echo "Upgrade complete! Crossfeed is now at version $NEW_VERSION."
 echo "=================================================="

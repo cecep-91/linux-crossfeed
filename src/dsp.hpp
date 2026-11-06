@@ -21,6 +21,17 @@ constexpr float MIN_SAMPLE_RATE = 8000.0f;
 constexpr float MAX_SAMPLE_RATE = 192000.0f;
 constexpr float TRANSITION_SECONDS = 0.020f;
 
+// Stereo-linked lookahead brickwall limiter (post-mix, optional).
+constexpr float LIMITER_CEILING_LINEAR = 0.988553f; // -0.1 dBFS target
+constexpr float LIMITER_LOOKAHEAD_SECONDS = 0.005f;
+constexpr float LIMITER_RELEASE_SECONDS = 0.080f;
+
+// Flat-mono voicing (legacy_voicing = false): the direct path is a pure flat
+// tap and the cross gain is capped so |mono| stays within +-1.5 dB of unity
+// by the triangle inequality, for ANY cross-path phase (delay, APF, shadow).
+constexpr float FLAT_MONO_MAX_CROSS_DB = -16.2f; // ~= 0.155 linear: +1.25/-1.45 dB worst case.
+constexpr float FLAT_MONO_MAX_CROSS = 0.1549f;
+
 // Extended / Advanced Crossfeed Constants
 constexpr float DEFAULT_DELAY_US = 280.0f;
 constexpr float MIN_DELAY_US = 0.0f;
@@ -121,6 +132,87 @@ private:
     size_t write_idx_ = 0;
 };
 
+// The worst-case cross-ear delay must fit the delay line at the maximum
+// sample rate, with headroom for the linear-interpolation read window.
+static_assert(MAX_DELAY_US * MAX_SAMPLE_RATE / 1e6 < DelayLine::BUFFER_SIZE - 8,
+    "maximum cross-ear delay must fit the delay line at 192 kHz with headroom");
+
+// Integer-delay ring for the limiter's lookahead window. Single audio-thread
+// owner, fixed storage, no fractional machinery.
+class LookaheadRing {
+public:
+    static constexpr size_t CAPACITY = 1024; // Power of two; fits 5 ms at 192 kHz.
+
+    void reset() noexcept {
+        std::fill(buffer_, buffer_ + CAPACITY, 0.0f);
+        write_idx_ = 0;
+    }
+
+    void configure(unsigned delay_samples) noexcept {
+        delay_ = delay_samples < 1 ? 1 :
+            (delay_samples > CAPACITY - 2 ? static_cast<unsigned>(CAPACITY - 2) : delay_samples);
+    }
+
+    // Push a sample and return the one delayed by the configured amount.
+    inline float process(float sample) noexcept {
+        buffer_[write_idx_] = sample;
+        const float delayed = buffer_[(write_idx_ - delay_) & (CAPACITY - 1)];
+        write_idx_ = (write_idx_ + 1) & (CAPACITY - 1);
+        return delayed;
+    }
+
+private:
+    float buffer_[CAPACITY] = {0.0f};
+    size_t write_idx_ = 0;
+    unsigned delay_ = 1;
+};
+
+static_assert(LookaheadRing::CAPACITY - 2 >= static_cast<size_t>(MAX_SAMPLE_RATE * LIMITER_LOOKAHEAD_SECONDS),
+    "5 ms limiter lookahead must fit the ring at 192 kHz");
+
+// Sliding-window maximum over one lookahead horizon. Monotonic queue,
+// amortized O(1) per sample, fixed storage, single audio-thread owner.
+class PeakHold {
+public:
+    static constexpr size_t CAPACITY = 1024; // Power of two; fits 5 ms at 192 kHz.
+
+    void configure(unsigned window_samples) noexcept {
+        window_ = window_samples < 1 ? 1 :
+            (window_samples > CAPACITY - 2 ? static_cast<unsigned>(CAPACITY - 2) : window_samples);
+        reset();
+    }
+
+    void reset() noexcept {
+        head_ = tail_ = 0;
+        write_idx_ = 0;
+    }
+
+    // Register a sample and return the maximum over the last `window_` samples.
+    float process(float sample) noexcept {
+        const unsigned now = write_idx_++;
+        while (head_ != tail_ && now - indexes_[head_] >= window_)
+            head_ = (head_ + 1) & (CAPACITY - 1);
+        while (head_ != tail_) {
+            const size_t back = (tail_ + CAPACITY - 1) & (CAPACITY - 1);
+            if (values_[back] >= sample) break;
+            tail_ = back;
+        }
+        values_[tail_] = sample;
+        indexes_[tail_] = now;
+        tail_ = (tail_ + 1) & (CAPACITY - 1);
+        return values_[head_];
+    }
+
+private:
+    float values_[CAPACITY] = {0.0f};
+    unsigned indexes_[CAPACITY] = {0};
+    size_t head_ = 0, tail_ = 0;
+    unsigned write_idx_ = 0, window_ = 1;
+};
+
+static_assert(PeakHold::CAPACITY - 2 >= static_cast<size_t>(MAX_SAMPLE_RATE * LIMITER_LOOKAHEAD_SECONDS),
+    "5 ms limiter window must fit the hold at 192 kHz");
+
 struct FilterParams {
     uint64_t generation = 0;
     float sample_rate = 48000.0f;
@@ -133,6 +225,7 @@ struct FilterParams {
     bool advanced_effects = true;
     bool enabled = true;
     bool limiter = false;
+    bool legacy_voicing = true; // true: exact historical sound; false: flat-mono voicing.
     float preamp_db = 0.0f;
     float preamp_linear = 1.0f;
 
@@ -142,6 +235,7 @@ struct FilterParams {
     BiquadCoeffs shadow_coeffs;
 
     float gain2 = FULL_GAIN2;
+    float cross_gain = FULL_GAIN2; // Effective cross gain (capped in flat-mono voicing).
     float trim_linear = 0.8414f;
     float delay_samples = 13.44f;
 };
@@ -150,6 +244,15 @@ struct ListeningStatus {
     float input_peak = 0, output_peak = 0;
     float input_hold = 0, output_hold = 0;
     bool input_clip = false, output_clip = false;
+    bool input_invalid = false; // Non-finite source samples were silenced.
+    float limiter_gain = 1.0f; // Per-block minimum gain; 1.0 = not limiting.
+    // Per-channel peaks for real metering (combined fields kept for older clients).
+    float in_l = 0, in_r = 0, out_l = 0, out_r = 0;
+    float hold_in_l = 0, hold_in_r = 0, hold_out_l = 0, hold_out_r = 0;
+    // 4x-oversampled true peaks (linear; 0 when not computed this block).
+    float tp_in = 0, tp_out = 0;
+    // Block RMS of the stereo output (mean of L^2+R^2 over frames).
+    float rms_out = 0;
 };
 
 class CrossfeedDSP {
@@ -160,7 +263,7 @@ public:
     bool set_all_params(float sample_rate, float level_db, float freq_hz,
                         float delay_us, float phase_apf_hz, float center_trim_db,
                         float shadow_hz, bool advanced_effects, bool enabled,
-                        bool limiter = false);
+                        bool limiter = false, bool legacy_voicing = true);
 
     bool set_snapshot(FilterParams params);
     bool set_preamp_db(float value);
@@ -261,9 +364,30 @@ private:
     bool started_ = false;
     bool awaiting_rate_ = false;
 
+    // Lookahead limiter state. Audio thread only; the delay rings stay warm
+    // while the stage is disabled so enabling it never replays stale audio.
+    LookaheadRing lim_ring_l_, lim_ring_r_;
+    PeakHold lim_hold_;
+    float lim_env_ = 1.0f;
+    float lim_attack_coef_ = 1.0f;
+    float lim_release_coef_ = 1.0f;
+    float limiter_config_rate_ = 0.0f;
+    bool limiter_on_ = false;
+    void configure_limiter(float sample_rate) noexcept;
+
     uint64_t meter_revision_ = 0;
     ListeningStatus meters_;
     float block_input_peak_ = 0, block_output_peak_ = 0;
+    float block_in_l_ = 0, block_in_r_ = 0, block_out_l_ = 0, block_out_r_ = 0;
+    // True-peak state: 4-sample history per channel pair, block maxima.
+    float tp_hist_in_[4] = {0, 0, 0, 0}, tp_hist_out_[4] = {0, 0, 0, 0};
+    unsigned tp_hist_fill_ = 0;
+    float block_tp_in_ = 0, block_tp_out_ = 0;
+    double block_rms_sum_ = 0; // Sum of (l^2 + r^2) over the block.
+    unsigned block_frames_ = 0;
+    float block_limiter_gain_ = 1.0f; // Audio thread only; per-block minimum.
+    bool block_input_invalid_ = false; // Audio thread only; per-block detection.
+    bool input_reset_pending_ = false; // Audio thread only; state purge at next block.
     void meter_sample(float l, float r, float out_l, float out_r) noexcept;
     void publish_meters() noexcept;
     // Inverse triple buffer: RT writer, serialized non-RT telemetry readers.

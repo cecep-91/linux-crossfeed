@@ -10,6 +10,8 @@
 namespace crossfeed {
 
 class PulseBackend : public AudioBackend {
+    friend struct PulseRoutingTestAccess;
+
 public:
     PulseBackend();
     ~PulseBackend() override;
@@ -19,6 +21,7 @@ public:
     void stop() override;
 
     std::string get_backend_name() const override { return "PulseAudio/PipeWire-Pulse"; }
+    uint32_t get_reported_latency_us() const override { return reported_latency_us_.load(std::memory_order_relaxed); }
     std::string get_active_target() const override { return active_target_; }
     uint32_t get_sample_rate() const override { return sample_rate_; }
     uint32_t get_buffer_frames() const override { return buffer_frames_; }
@@ -48,6 +51,18 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<uint32_t> reported_latency_us_{0};
+};
+
+// Test-only handle to the routing helpers; never touches a sound server.
+struct PulseRoutingTestAccess {
+    static bool load(PulseBackend& backend) { return backend.load_null_sink(); }
+    static void unload(PulseBackend& backend) { backend.unload_null_sink(); }
+    static void prime(PulseBackend& backend, const std::string& original_default,
+                      const std::string& active) {
+        backend.original_default_sink_ = original_default;
+        backend.active_target_ = active;
+    }
 };
 
 } // namespace crossfeed

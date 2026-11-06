@@ -1,6 +1,9 @@
 #include "dsp.hpp"
 #include "config.hpp"
 #include "ipc.hpp"
+#include "protocol.hpp"
+#include "service.hpp"
+#include "version.hpp"
 #include "audio_backend.hpp"
 #include "benchmark.hpp"
 #include "gui.hpp"
@@ -60,6 +63,8 @@ static void print_help(const char* prog) {
               << "Commands:\n"
               << "  gui, app          Launch the graphical user interface with system tray (default)\n"
               << "  run               Run the crossfeed engine in the foreground\n"
+              << "  install-service   Install a systemd user unit for the engine\n"
+              << "  uninstall-service Remove the systemd user unit\n"
               << "  start             Start the crossfeed engine in the background (daemon)\n"
               << "  stop              Stop the running crossfeed engine\n"
               << "  restart           Restart the crossfeed engine\n"
@@ -71,6 +76,9 @@ static void print_help(const char* prog) {
               << "  preset <name>     Apply a psychoacoustic preset (e.g. meier, chumoy, bs2b, linkwitz, studio)\n"
               << "  sinks             List available physical audio output devices\n"
               << "  target <name>     Switch target output device (or 'auto' for smart hotplug)\n"
+              << "  apps              List routed applications and their exclusion status\n"
+              << "  exclude <name>    Keep an application out of crossfeed processing\n"
+              << "  include <name>    Route an application through crossfeed again\n"
               << "  set               Adjust filter parameters live (including --preamp <dB>)\n"
               << "  ab store a|b      Save current sound to an A/B slot (engine session)\n"
               << "  ab a|b|dry        Listen to slot A, slot B, or dry audio with the same output trim\n"
@@ -81,8 +89,9 @@ static void print_help(const char* prog) {
               << "  help, --help      Show this help message\n"
               << "  --version         Show version information\n\n"
               << "Run Options:\n"
-              << "  --backend <name>  Audio backend: 'auto' (default), 'pipewire', 'pulse', 'alsa'\n"
+              << "  --backend <name>  Audio backend: 'auto' (default), 'pipewire', 'pulse', 'alsa' (experimental)\n"
               << "  --target <sink>   Target output sink (default: auto non-crossfeed sink)\n"
+              << "  --alsa-in <dev>   ALSA capture device (experimental; e.g. hw:Loopback,1,1 with snd-aloop)\n"
               << "  --level <dB>      Crossfeed blend level in dB (-30.0 to -3.0, default: -10.0)\n"
               << "  --freq <Hz>       Crossover frequency in Hz (200 to 2000, default: 700)\n"
               << "  --delay <us>      Acoustic delay in microseconds (0 to 800, default: 280)\n"
@@ -90,6 +99,7 @@ static void print_help(const char* prog) {
               << "  --trim <dB>       Center summing gain trim in dB (-6.0 to 0.0, default: -1.5)\n"
               << "  --shadow <Hz>     Head acoustic shadow cutoff in Hz (1000 to 8000, default: 3000)\n"
               << "  --advanced <0|1>  Enable all acoustic spatial effects (1) or pure crossfeed (0)\n"
+              << "  --limiter <0|1>   Enable the safety limiter (lookahead, -0.1 dBFS ceiling)\n"
               << "  --pure            Pure crossfeed mode (bypass delay, phase, shadow, and trim)\n"
               << "  --rate <Hz>       Sample rate (8000–192000, default: 48000)\n"
               << "  --buffer <frames> Buffer size; PipeWire reports negotiated quantum (default: 256)\n"
@@ -104,6 +114,7 @@ static void print_help(const char* prog) {
               << "  --trim <dB>       Set center summing gain trim in dB\n"
               << "  --shadow <Hz>     Set head shadow cutoff in Hz\n"
               << "  --advanced <0|1>  Set all effects (1) or pure crossfeed (0)\n"
+              << "  --limiter <0|1>   Enable (1) or disable (0) the safety limiter\n"
               << "  --pure            Switch to pure crossfeed mode\n"
               << "  --effects         Switch to all effects mode\n"
               << "  --enabled <0|1>   Set filter active (1) or bypassed (0)\n\n"
@@ -129,6 +140,16 @@ static int cmd_run(int argc, char** argv) {
                 return 1;
             }
             config.target_sink = argv[++i];
+        } else if (arg == "--alsa-in") {
+            if (i + 1 >= argc) {
+                std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
+                return 1;
+            }
+            config.alsa_in_device = argv[++i];
+            if (config.alsa_in_device.empty()) {
+                std::cerr << "[crossfeed] Error: Option " << arg << " requires a non-empty device name.\n";
+                return 1;
+            }
         } else if (arg == "--level") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
@@ -183,6 +204,17 @@ static int cmd_run(int argc, char** argv) {
                 return 1;
             }
             config.advanced_effects = (std::string(argv[++i]) == "1");
+        } else if (arg == "--limiter") {
+            if (i + 1 >= argc) {
+                std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
+                return 1;
+            }
+            const std::string value = argv[++i];
+            if (value != "0" && value != "1") {
+                std::cerr << "[crossfeed] Error: Invalid boolean value for " << arg << ": '" << value << "' (expected 0 or 1)\n";
+                return 1;
+            }
+            config.limiter = (value == "1");
         } else if (arg == "--pure") {
             config.advanced_effects = false;
         } else if (arg == "--effects") {
@@ -218,7 +250,7 @@ static int cmd_run(int argc, char** argv) {
               << "  Freq: " << config.freq_hz << " Hz\n"
               << "  Delay: " << config.delay_us << " µs\n"
               << "  Phase APF: " << config.phase_apf_hz << " Hz\n"
-              << "  Center Trim: " << config.center_trim_db << " dB\n"
+              << "  Output trim: " << config.center_trim_db << " dB\n"
               << "  Head Shadow: " << config.shadow_hz << " Hz\n"
               << "  Filter: " << (config.enabled ? "ENABLED" : "BYPASSED") << "\n";
 
@@ -231,7 +263,7 @@ static int cmd_run(int argc, char** argv) {
     CrossfeedDSP dsp;
     if (!dsp.set_all_params(static_cast<float>(config.sample_rate), config.level_db, config.freq_hz,
                        config.delay_us, config.phase_apf_hz, config.center_trim_db, config.shadow_hz,
-                       config.advanced_effects, config.enabled)) {
+                       config.advanced_effects, config.enabled, config.limiter, config.legacy_voicing)) {
         std::cerr << "[crossfeed] Invalid non-finite DSP settings.\n";
         return 1;
     }
@@ -244,6 +276,8 @@ static int cmd_run(int argc, char** argv) {
         return 1;
     }
 
+    backend->configure_capture(config.alsa_in_device);
+    backend->set_excluded_apps(config.excluded_apps);
     if (!backend->init(&dsp, config.target_sink, config.sample_rate, config.buffer_frames)) {
         std::cerr << "[crossfeed] Error: Failed to initialize backend.\n";
         return 1;
@@ -351,24 +385,20 @@ static int cmd_status(bool json_output) {
               << "       Crossfeed Engine Status          \n"
               << "========================================\n";
 
+    protocol::Json doc;
+    const bool parsed = protocol::parse(resp, doc) && doc.type == protocol::Json::Type::Object;
     auto get_field = [&](const std::string& key) -> std::string {
-        std::string search = "\"" + key + "\"";
-        size_t pos = resp.find(search);
-        if (pos == std::string::npos) return "";
-        pos = resp.find(':', pos + search.length());
-        if (pos == std::string::npos) return "";
-        size_t start = pos + 1;
-        while (start < resp.size() && (resp[start] == ' ' || resp[start] == '\t' || resp[start] == '\r' || resp[start] == '\n')) start++;
-        if (start >= resp.size()) return "";
-        if (resp[start] == '\"') {
-            size_t end = resp.find('\"', start + 1);
-            if (end == std::string::npos) return "";
-            return resp.substr(start + 1, end - start - 1);
-        } else {
-            size_t end = resp.find_first_of(",}\r\n", start);
-            if (end == std::string::npos) end = resp.size();
-            return resp.substr(start, end - start);
+        if (!parsed) return "";
+        const protocol::Json* field = doc.find(key);
+        if (!field) return "";
+        if (field->type == protocol::Json::Type::String) return field->string;
+        if (field->type == protocol::Json::Type::Bool) return field->boolean ? "true" : "false";
+        if (field->type == protocol::Json::Type::Number) {
+            std::ostringstream value;
+            value << field->number;
+            return value.str();
         }
+        return "";
     };
 
     std::string st = get_field("status");
@@ -390,13 +420,15 @@ static int cmd_status(bool json_output) {
               << "  Filter:         " << (en == "true" ? "ON (Processing active)" : "OFF (Bypassed)") << "\n"
               << "  Preset:         " << (prs.empty() ? "Custom" : prs) << "\n"
               << "  Mode:           " << (adv == "false" ? "Pure Crossfeed (Basic blend only)" : "All Effects (ITD, APF, Shadow, Trim)") << "\n"
-              << "  Blend Level:    " << lvl << " dB\n"
+              << "  Blend:          " << lvl << " dB\n"
               << "  Crossover:      " << frq << " Hz\n"
               << "  Delay (ITD):    " << (del.empty() ? "280" : del) << " µs\n"
               << "  Phase All-Pass: " << (phs.empty() ? "1500" : phs) << " Hz\n"
-              << "  Center Trim:    " << (trm.empty() ? "-1.5" : trm) << " dB\n"
+              << "  Output trim:    " << (trm.empty() ? "-1.5" : trm) << " dB\n"
               << "  Head Shadow:    " << (shd.empty() ? "3000" : shd) << " Hz\n"
-              << "  Preamp:         " << get_field("preamp_db") << " dB\n"
+              << "  Output volume:  " << get_field("preamp_db") << " dB\n"
+              << "  Safety Limiter: " << (get_field("limiter") == "true" ? "ON" : "OFF")
+              << " (gain reduction " << get_field("limiting") << " dB)\n"
               << "  Bypass trim:    " << (get_field("bypass_follows_trim") == "true" ? "Follows active output trim" : "Not reported by engine") << "\n"
               << "  Backend:        " << bk << "\n"
               << "  Output Sink:    " << tgt << "\n"
@@ -498,6 +530,17 @@ static int cmd_set(int argc, char** argv) {
             cmd += " advanced=" + val;
         } else if (arg == "--pure") {
             cmd += " pure=1";
+        } else if (arg == "--limiter") {
+            if (i + 1 >= argc) {
+                std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
+                return 1;
+            }
+            std::string val = argv[++i];
+            if (val != "0" && val != "1") {
+                std::cerr << "[crossfeed] Error: Invalid boolean value for " << arg << ": '" << val << "' (expected 0 or 1)\n";
+                return 1;
+            }
+            cmd += " limiter=" + val;
         } else if (arg == "--effects") {
             cmd += " advanced=1";
         } else if (arg == "--enabled") {
@@ -514,7 +557,7 @@ static int cmd_set(int argc, char** argv) {
         }
     }
     if (cmd == "SET") {
-        std::cerr << "Usage: crossfeed set [--level <dB>] [--freq <Hz>] [--delay <us>] [--phase <Hz>] [--trim <dB>] [--shadow <Hz>] [--advanced <0|1>] [--pure] [--effects] [--enabled <0|1>]\n";
+        std::cerr << "Usage: crossfeed set [--level <dB>] [--freq <Hz>] [--delay <us>] [--phase <Hz>] [--trim <dB>] [--shadow <Hz>] [--advanced <0|1>] [--limiter <0|1>] [--pure] [--effects] [--enabled <0|1>]\n";
         return 1;
     }
 
@@ -620,13 +663,9 @@ static int cmd_sinks(bool json_output = false) {
         return 0;
     }
 
-    std::string active_sink;
-    size_t act_pos = resp.find("\"active\": \"");
-    if (act_pos != std::string::npos) {
-        act_pos += 11;
-        size_t end = resp.find('"', act_pos);
-        if (end != std::string::npos) active_sink = resp.substr(act_pos, end - act_pos);
-    }
+    protocol::Json doc;
+    const bool parsed = protocol::parse(resp, doc) && doc.type == protocol::Json::Type::Object;
+    const std::string active_sink = parsed ? doc.text("active") : "";
 
     std::cout << "================================================================================\n"
               << "                         Audio Output Devices                           \n"
@@ -634,16 +673,15 @@ static int cmd_sinks(bool json_output = false) {
               << "  STATUS    DEVICE NAME / ENDPOINT\n"
               << "--------------------------------------------------------------------------------\n";
 
-    size_t pos = 0;
-    while ((pos = resp.find("\"name\": \"", pos)) != std::string::npos) {
-        pos += 9;
-        size_t end = resp.find('"', pos);
-        if (end == std::string::npos) break;
-        std::string name = resp.substr(pos, end - pos);
-        pos = end + 1;
-
-        bool is_active = (!active_sink.empty() && name == active_sink);
-        std::cout << "  " << (is_active ? "● ACTIVE  " : "          ") << name << "\n";
+    if (parsed) {
+        if (const protocol::Json* list = doc.find("sinks"); list && list->type == protocol::Json::Type::Array) {
+            for (const auto& entry : list->array) {
+                const std::string name = entry.text("name", "");
+                if (name.empty()) continue;
+                const bool is_active = (!active_sink.empty() && name == active_sink);
+                std::cout << "  " << (is_active ? "● ACTIVE  " : "          ") << name << "\n";
+            }
+        }
     }
 
     std::cout << "================================================================================\n"
@@ -671,6 +709,87 @@ static int cmd_target(int argc, char** argv) {
     cfg.target_sink = target;
     Config::save_state(cfg);
     std::cout << "Engine is stopped. Saved target output '" << target << "' to configuration.\n";
+    return 0;
+}
+
+static int cmd_apps() {
+    std::string resp;
+    if (!IpcClient::send_command(Config::get_socket_path(), "APPS", resp)) {
+        std::cerr << "Crossfeed engine is not running.\n";
+        return 1;
+    }
+    protocol::Json doc;
+    if (!protocol::parse(resp, doc) || doc.type != protocol::Json::Type::Object) {
+        std::cerr << "Engine returned an unreadable application list.\n";
+        return 1;
+    }
+    const protocol::Json* apps = doc.find("apps");
+    std::cout << "=========================================================================\n"
+              << "                     Routed Applications                     \n"
+              << "=========================================================================\n"
+              << "  STATUS        APPLICATION\n"
+              << "-------------------------------------------------------------------------\n";
+    bool any = false;
+    if (apps && apps->type == protocol::Json::Type::Array) {
+        for (const auto& entry : apps->array) {
+            const std::string name = entry.text("name", "");
+            if (name.empty()) continue;
+            any = true;
+            std::cout << "  " << (entry.flag("excluded", false) ? "EXCLUDED   " : "processed  ") << name << "\n";
+        }
+    }
+    if (!any) std::cout << "  (no applications are currently routed)\n";
+    std::cout << "=========================================================================\n"
+              << "Exclude: crossfeed exclude <name>   Include: crossfeed include <name>\n";
+    return 0;
+}
+
+static int cmd_exclude(const std::string& name, bool exclude) {
+    if (name.empty()) {
+        std::cerr << "Usage: crossfeed " << (exclude ? "exclude" : "include") << " <application>\n";
+        return 1;
+    }
+    std::string resp;
+    const std::string command = std::string(exclude ? "EXCLUDE " : "INCLUDE ") + name;
+    if (!IpcClient::send_command(Config::get_socket_path(), command, resp)) {
+        std::cerr << "Crossfeed engine is not running.\n";
+        return 1;
+    }
+    if (resp.find("error") != std::string::npos) {
+        std::cerr << resp << "\n";
+        return 1;
+    }
+    std::cout << (exclude ? "Excluded " : "Included ") << name << " successfully.\n";
+    return 0;
+}
+
+static int cmd_service(bool install) {
+    if (install) {
+        const std::string unit = systemd_unit_path();
+        if (!write_file_if(unit, CROSSFEED_UNIT_TEMPLATE)) {
+            std::cerr << "Could not write " << unit << "\n";
+            return 1;
+        }
+        std::cout << "Wrote " << unit << "\n";
+        if (!systemd_available()) {
+            std::cout << "Notice: systemd is not active on this host (e.g. Void Linux / runit / OpenRC).\n"
+                      << "Crossfeed does not require systemd: run 'crossfeed start' for a standalone daemon,\n"
+                      << "or enable 'Start with the desktop' in the GUI application menu (XDG autostart).\n";
+            return 0;
+        }
+        const int res = system("systemctl --user daemon-reload 2>/dev/null && "
+                               "systemctl --user enable --now crossfeed.service 2>/dev/null");
+        if (res != 0)
+            std::cout << "Unit written. systemctl enable failed or systemd is unavailable;\n"
+                         "the engine still starts on demand via the GUI or 'crossfeed start'.\n";
+        else
+            std::cout << "Enabled and started crossfeed.service (systemd --user).\n";
+        return 0;
+    }
+    (void)system("systemctl --user disable --now crossfeed.service 2>/dev/null");
+    std::error_code ec;
+    const bool removed = std::filesystem::remove(std::filesystem::path(systemd_unit_path()), ec);
+    std::cout << (removed ? "Removed " : "No unit at ") << systemd_unit_path() << "\n";
     return 0;
 }
 
@@ -772,6 +891,16 @@ int main(int argc, char** argv) {
         return cmd_preset(argc, argv);
     } else if (cmd == "sinks") {
         return cmd_sinks(argc > 2 && std::string(argv[2]) == "--json");
+    } else if (cmd == "install-service") {
+        return cmd_service(true);
+    } else if (cmd == "uninstall-service") {
+        return cmd_service(false);
+    } else if (cmd == "apps") {
+        return cmd_apps();
+    } else if (cmd == "exclude" && argc > 2) {
+        return cmd_exclude(argv[2], true);
+    } else if (cmd == "include" && argc > 2) {
+        return cmd_exclude(argv[2], false);
     } else if (cmd == "target") {
         return cmd_target(argc, argv);
     } else if (cmd == "set") {
@@ -797,10 +926,10 @@ int main(int argc, char** argv) {
     } else if (cmd == "check-update" || cmd == "check") {
         return cmd_update(argc, argv, true);
     } else if (cmd == "bench") {
-        run_benchmark();
+        run_benchmark(argc, argv);
         return 0;
     } else if (cmd == "--version" || cmd == "-v") {
-        std::cout << "pipewire-crossfeed 2.7.0 (standalone)\n";
+        std::cout << "pipewire-crossfeed " << CROSSFEED_VERSION_STRING << " (standalone)\n";
         return 0;
     } else if (cmd == "help" || cmd == "--help" || cmd == "-h") {
         print_help(argv[0]);

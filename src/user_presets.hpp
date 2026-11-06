@@ -35,12 +35,14 @@ public:
     static std::string encode(const std::vector<UserPreset>& presets) {
         std::ostringstream out;
         out.imbue(std::locale::classic());
-        out << "CROSSFEED_PRESETS 1\n" << std::setprecision(9);
+        // Version 2 adds the voicing flag; version 1 files decode as legacy.
+        out << "CROSSFEED_PRESETS 2\n" << std::setprecision(9);
         for (const auto& entry : presets) {
             const auto& p = entry.params;
             out << std::quoted(entry.name) << ' ' << p.level_db << ' ' << p.freq_hz << ' '
                 << p.delay_us << ' ' << p.phase_apf_hz << ' ' << p.center_trim_db << ' '
-                << p.shadow_hz << ' ' << int(p.advanced_effects) << ' ' << p.preamp_db << '\n';
+                << p.shadow_hz << ' ' << int(p.advanced_effects) << ' ' << p.preamp_db << ' '
+                << int(p.legacy_voicing) << '\n';
         }
         return out.str();
     }
@@ -48,18 +50,23 @@ public:
         if (text.size() > 65536) { error = "Preset file exceeds 64 KiB."; return false; }
         std::istringstream input(text); input.imbue(std::locale::classic());
         std::string line;
-        if (!std::getline(input, line) || line != "CROSSFEED_PRESETS 1") {
-            error = "Unsupported preset format. Expected CROSSFEED_PRESETS 1."; return false;
+        const bool got_header = static_cast<bool>(std::getline(input, line));
+        const bool v2 = got_header && line == "CROSSFEED_PRESETS 2";
+        if (!got_header || (!v2 && line != "CROSSFEED_PRESETS 1")) {
+            error = "Unsupported preset format. Expected CROSSFEED_PRESETS 1 or 2."; return false;
         }
         std::vector<UserPreset> parsed;
         while (std::getline(input, line)) {
             if (line.empty()) continue;
-            UserPreset entry; int advanced = 0;
+            UserPreset entry; int advanced = 0, legacy = 1;
             std::istringstream row(line); row.imbue(std::locale::classic());
             auto& p = entry.params;
-            if (!(row >> std::quoted(entry.name) >> p.level_db >> p.freq_hz >> p.delay_us >>
-                  p.phase_apf_hz >> p.center_trim_db >> p.shadow_hz >> advanced >> p.preamp_db) ||
-                !valid_name(entry.name) || !valid_params(p) || (advanced != 0 && advanced != 1)) {
+            bool ok = static_cast<bool>(row >> std::quoted(entry.name) >> p.level_db >> p.freq_hz >>
+                p.delay_us >> p.phase_apf_hz >> p.center_trim_db >> p.shadow_hz >> advanced >>
+                p.preamp_db);
+            if (ok && v2) ok = static_cast<bool>(row >> legacy);
+            if (!ok || !valid_name(entry.name) || !valid_params(p) ||
+                (advanced != 0 && advanced != 1) || (legacy != 0 && legacy != 1)) {
                 error = "Invalid preset name or parameter values."; return false;
             }
             row >> std::ws;
@@ -68,9 +75,11 @@ public:
                 error = "Duplicate preset name in file."; return false;
             }
             p.advanced_effects = advanced != 0;
+            p.legacy_voicing = legacy != 0; // Version 1 files are always legacy.
             parsed.push_back(entry);
             if (parsed.size() > 128) { error = "At most 128 presets are supported."; return false; }
         }
+        if (parsed.empty()) { error = "No presets found in file."; return false; }
         output = std::move(parsed);
         return true;
     }

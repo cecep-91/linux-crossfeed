@@ -143,24 +143,24 @@ private:
         // Legend uses both line patterns and text, including in high-contrast themes.
         for (int series = 0; series < 2; ++series) {
             const double lx = left + series * 146;
-            ink(series == 0 ? accent : fg, 1);
+            ink(series == 0 ? accent : fg, graph.has_ghost ? 0.40 : 1.0);
             const double dash[] = {5, 4};
             cairo_set_dash(cr, dash, series ? 2 : 0, 0);
             cairo_set_line_width(cr, 2);
             cairo_move_to(cr, lx, 10); cairo_line_to(cr, lx + 22, 10); cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
-            ink(fg, 0.85);
-            text(w, cr, series ? "Side · L − R" : "Mono · L + R", lx + 30, 10);
+            ink(fg, graph.has_ghost ? 0.45 : 0.85);
+            text(w, cr, series ? "Side · L − R" : (graph.has_ghost ? "Active Mono" : "Mono · L + R"), lx + 30, 10);
         }
-        if (graph.has_ghost && plot_width >= 380) {
-            const double lx = left + 292;
-            ink(fg, 0.45);
-            const double gdash[] = {3, 3};
+        if (graph.has_ghost && plot_width >= 340) {
+            const double lx = left + 280;
+            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 1.0);
+            const double gdash[] = {4, 3};
             cairo_set_dash(cr, gdash, 2, 0);
-            cairo_set_line_width(cr, 1.4);
+            cairo_set_line_width(cr, 2.2);
             cairo_move_to(cr, lx, 10); cairo_line_to(cr, lx + 22, 10); cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
-            ink(fg, 0.55);
+            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.95);
             text(w, cr, graph.ghost_label.c_str(), lx + 30, 10);
         }
         const double db_step = graph.lower_db < -24 ? 12 : 6;
@@ -187,33 +187,11 @@ private:
         }
         cairo_save(cr);
         cairo_rectangle(cr, left, top, plot_width, plot_height); cairo_clip(cr);
-        if (graph.has_ghost) {
-            ink(fg, 0.22);
-            cairo_set_line_width(cr, 1.3);
-            const double ghost_dash_mono[] = {3, 3};
-            cairo_set_dash(cr, ghost_dash_mono, 2, 0);
-            bool first = true;
-            for (const auto& p : graph.ghost_points) {
-                if (first) cairo_move_to(cr, x(p.frequency), y(p.mono));
-                else cairo_line_to(cr, x(p.frequency), y(p.mono));
-                first = false;
-            }
-            cairo_stroke(cr);
-
-            const double ghost_dash_side[] = {2, 4};
-            cairo_set_dash(cr, ghost_dash_side, 2, 0);
-            first = true;
-            for (const auto& p : graph.ghost_points) {
-                if (first) cairo_move_to(cr, x(p.frequency), y(p.side));
-                else cairo_line_to(cr, x(p.frequency), y(p.side));
-                first = false;
-            }
-            cairo_stroke(cr);
-            cairo_set_dash(cr, nullptr, 0, 0);
-        }
-        // Draw side first so the solid mono trace stays visible when bypassed.
+        // Draw active curves first (dimmed when hovering preview)
+        const double active_mono_alpha = graph.has_ghost ? 0.35 : 1.0;
+        const double active_side_alpha = graph.has_ghost ? 0.20 : 0.65;
         for (int series : {1, 0}) {
-            ink(series == 0 ? accent : fg, series == 0 ? 1.0 : 0.65);
+            ink(series == 0 ? accent : fg, series == 0 ? active_mono_alpha : active_side_alpha);
             cairo_set_line_width(cr, series == 0 ? 2.5 : 1.8);
             const double dash[] = {5, 4};
             cairo_set_dash(cr, dash, series ? 2 : 0, 0);
@@ -224,6 +202,36 @@ private:
                 first = false;
             }
             cairo_stroke(cr);
+            cairo_set_dash(cr, nullptr, 0, 0);
+        }
+        // Draw preview/ghost curves on top in vibrant electric cyan!
+        if (graph.has_ghost) {
+            // Preview Mono
+            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.95);
+            cairo_set_line_width(cr, 2.4);
+            const double ghost_dash_mono[] = {5, 3};
+            cairo_set_dash(cr, ghost_dash_mono, 2, 0);
+            bool first = true;
+            for (const auto& p : graph.ghost_points) {
+                if (first) cairo_move_to(cr, x(p.frequency), y(p.mono));
+                else cairo_line_to(cr, x(p.frequency), y(p.mono));
+                first = false;
+            }
+            cairo_stroke(cr);
+
+            // Preview Side
+            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.55);
+            cairo_set_line_width(cr, 1.6);
+            const double ghost_dash_side[] = {3, 3};
+            cairo_set_dash(cr, ghost_dash_side, 2, 0);
+            first = true;
+            for (const auto& p : graph.ghost_points) {
+                if (first) cairo_move_to(cr, x(p.frequency), y(p.side));
+                else cairo_line_to(cr, x(p.frequency), y(p.side));
+                first = false;
+            }
+            cairo_stroke(cr);
+            cairo_set_dash(cr, nullptr, 0, 0);
         }
         // Crossover handle edits the same adjustment as the native slider.
         const double cutoff_x = x(graph.params.freq_hz);
@@ -358,6 +366,169 @@ public:
             gtk_tooltip_set_text(tip, label);
         }
         return TRUE;
+    }
+};
+
+// Sample-peak meter with real ballistics: two channel bars, dB ticks at
+// -6/-12/-18, peak-hold markers decaying at 24 dB/s (~2.5 s across the
+// 60 dB window), and numeric dBFS labels. GTK-thread only.
+class StereoMeter {
+public:
+    struct Channel {
+        float peak_db = -60.0f;   // Current block peak.
+        float hold_db = -60.0f;   // Decaying peak hold.
+        gint64 hold_ms = 0;       // When the hold was last matched.
+    };
+
+    GtkWidget* widget = nullptr;
+    Channel left, right;
+    static constexpr float FLOOR_DB = -60.0f;
+    static constexpr float HOLD_DECAY_DB_PER_S = 24.0f; // ~2.5 s over the window.
+
+    // Pure state transition, unit-tested without GTK: convert a linear peak
+    // to dB, latch the hold, and decay it based on elapsed wall time.
+    static void update_channel(Channel& channel, float linear_peak, gint64 now_ms) {
+        float db = FLOOR_DB;
+        if (linear_peak > 0.0f && std::isfinite(linear_peak))
+            db = std::max(FLOOR_DB, std::min(0.0f, 20.0f * std::log10(linear_peak)));
+        channel.peak_db = db;
+        if (db >= channel.hold_db) {
+            channel.hold_db = db;
+            channel.hold_ms = now_ms;
+        } else if (channel.hold_db > FLOOR_DB) {
+            const float elapsed_s = static_cast<float>(now_ms - channel.hold_ms) / 1000.0f;
+            channel.hold_db = std::max(FLOOR_DB, channel.hold_db - HOLD_DECAY_DB_PER_S * elapsed_s);
+        }
+    }
+
+    void update(float left_peak, float right_peak, gint64 now_ms) {
+        update_channel(left, left_peak, now_ms);
+        update_channel(right, right_peak, now_ms);
+        if (widget) gtk_widget_queue_draw(widget);
+    }
+
+    GtkWidget* create(const char* name) {
+        widget = gtk_drawing_area_new();
+        gtk_widget_set_size_request(widget, 220, 62);
+        gtk_widget_set_hexpand(widget, TRUE);
+        atk_object_set_name(gtk_widget_get_accessible(widget), name);
+        atk_object_set_role(gtk_widget_get_accessible(widget), ATK_ROLE_LEVEL_BAR);
+        g_signal_connect(widget, "draw", G_CALLBACK(draw), this);
+        return widget;
+    }
+
+private:
+    static void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
+        if (w < 2 * r) r = w / 2;
+        if (h < 2 * r) r = h / 2;
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x + w - r, y + r, r, -1.5707963, 0);
+        cairo_arc(cr, x + w - r, y + h - r, r, 0, 1.5707963);
+        cairo_arc(cr, x + r, y + h - r, r, 1.5707963, 3.1415926);
+        cairo_arc(cr, x + r, y + r, r, 3.1415926, 4.7123889);
+        cairo_close_path(cr);
+    }
+
+    static gboolean draw(GtkWidget* w, cairo_t* cr, gpointer data) {
+        auto& meter = *static_cast<StereoMeter*>(data);
+        GtkStyleContext* style = gtk_widget_get_style_context(w);
+        GdkRGBA fg, accent;
+        gtk_style_context_get_color(style, GTK_STATE_FLAG_NORMAL, &fg);
+        if (!gtk_style_context_lookup_color(style, "theme_selected_bg_color", &accent)) accent = fg;
+        const double width = gtk_widget_get_allocated_width(w);
+
+        const double left_pad = 20.0, right_pad = 56.0, top = 6.0;
+        const double bar_w = width - left_pad - right_pad;
+        const double bar_h = 9.0;
+        const double gap = 7.0;
+        if (bar_w <= 10.0) return FALSE;
+
+        const auto x_of = [&](float db) -> double {
+            const float frac = std::clamp((db - FLOOR_DB) / (0.0f - FLOOR_DB), 0.0f, 1.0f);
+            return left_pad + frac * bar_w;
+        };
+
+        const struct { const char* label; StereoMeter::Channel* ch; double y; } rows[] = {
+            {"L", &meter.left, top},
+            {"R", &meter.right, top + bar_h + gap}
+        };
+
+        cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 10.5);
+
+        for (const auto& row : rows) {
+            // 1. Channel label ("L" / "R")
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.75);
+            cairo_move_to(cr, 2.0, row.y + bar_h - 1.0);
+            cairo_show_text(cr, row.label);
+
+            // 2. Trough (Background slot)
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.10);
+            rounded_rect(cr, left_pad, row.y, bar_w, bar_h, 3.0);
+            cairo_fill(cr);
+
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.15);
+            cairo_set_line_width(cr, 1.0);
+            rounded_rect(cr, left_pad, row.y, bar_w, bar_h, 3.0);
+            cairo_stroke(cr);
+
+            // 3. Active filled level bar
+            if (row.ch->peak_db > FLOOR_DB) {
+                const double fill_w = std::max(4.0, x_of(row.ch->peak_db) - left_pad);
+                if (row.ch->peak_db >= -0.5f) {
+                    cairo_set_source_rgba(cr, 0.95, 0.25, 0.25, 0.95);
+                } else if (row.ch->peak_db >= -3.0f) {
+                    cairo_set_source_rgba(cr, 0.95, 0.70, 0.20, 0.95);
+                } else {
+                    gdk_cairo_set_source_rgba(cr, &accent);
+                }
+                rounded_rect(cr, left_pad, row.y, fill_w, bar_h, 3.0);
+                cairo_fill(cr);
+            }
+
+            // 4. Peak hold tick
+            if (row.ch->hold_db > FLOOR_DB) {
+                const double hx = std::clamp(x_of(row.ch->hold_db), left_pad, left_pad + bar_w);
+                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.95);
+                cairo_set_line_width(cr, 2.0);
+                cairo_move_to(cr, hx, row.y);
+                cairo_line_to(cr, hx, row.y + bar_h);
+                cairo_stroke(cr);
+            }
+
+            // 5. Numeric readout on the right
+            char num[24];
+            if (row.ch->peak_db <= -58.0f) {
+                std::snprintf(num, sizeof(num), "-- dB");
+            } else {
+                std::snprintf(num, sizeof(num), "%+.1f dB", row.ch->peak_db);
+            }
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.75);
+            cairo_move_to(cr, left_pad + bar_w + 6.0, row.y + bar_h - 1.0);
+            cairo_show_text(cr, num);
+        }
+
+        // Scale ticks and dB markings along the bottom
+        const double scale_y = top + 2.0 * bar_h + gap + 4.0;
+        cairo_set_font_size(cr, 9.0);
+        cairo_set_line_width(cr, 1.0);
+        for (float db : {-60.0f, -36.0f, -24.0f, -18.0f, -12.0f, -6.0f, 0.0f}) {
+            const double tx = x_of(db);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.25);
+            cairo_move_to(cr, tx, scale_y);
+            cairo_line_to(cr, tx, scale_y + 3.0);
+            cairo_stroke(cr);
+
+            char lbl[12];
+            std::snprintf(lbl, sizeof(lbl), "%.0f", db);
+            cairo_text_extents_t ext;
+            cairo_text_extents(cr, lbl, &ext);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.55);
+            cairo_move_to(cr, tx - ext.width / 2.0, scale_y + 12.0);
+            cairo_show_text(cr, lbl);
+        }
+
+        return FALSE;
     }
 };
 

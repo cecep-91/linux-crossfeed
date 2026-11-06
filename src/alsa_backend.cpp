@@ -36,7 +36,7 @@ std::vector<SinkDevice> AlsaBackend::list_sinks() {
     return list;
 }
 
-bool AlsaBackend::set_hw_params(snd_pcm_t* pcm) {
+bool AlsaBackend::set_hw_params(snd_pcm_t* pcm, uint32_t& rate, uint32_t& frames) {
     snd_pcm_hw_params_t* params;
     snd_pcm_hw_params_alloca(&params);
 
@@ -45,19 +45,23 @@ bool AlsaBackend::set_hw_params(snd_pcm_t* pcm) {
     if (snd_pcm_hw_params_set_format(pcm, params, SND_PCM_FORMAT_FLOAT_LE) < 0) return false;
     if (snd_pcm_hw_params_set_channels(pcm, params, 2) < 0) return false;
 
-    unsigned int rate = sample_rate_;
-    if (snd_pcm_hw_params_set_rate_near(pcm, params, &rate, nullptr) < 0) return false;
-    sample_rate_ = rate;
+    unsigned int hw_rate = rate;
+    if (snd_pcm_hw_params_set_rate_near(pcm, params, &hw_rate, nullptr) < 0) return false;
+    rate = hw_rate;
 
-    snd_pcm_uframes_t period_size = buffer_frames_;
+    snd_pcm_uframes_t period_size = frames;
     if (snd_pcm_hw_params_set_period_size_near(pcm, params, &period_size, nullptr) < 0) return false;
-    buffer_frames_ = static_cast<uint32_t>(period_size);
+    frames = static_cast<uint32_t>(period_size);
 
     snd_pcm_uframes_t buf_size = period_size * 4;
     if (snd_pcm_hw_params_set_buffer_size_near(pcm, params, &buf_size) < 0) return false;
 
     if (snd_pcm_hw_params(pcm, params) < 0) return false;
     return true;
+}
+
+void AlsaBackend::configure_capture(const std::string& device) {
+    capture_device_ = device;
 }
 
 bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32_t sample_rate, uint32_t buffer_frames) {
@@ -71,14 +75,24 @@ bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32
         out_device_ = "default";
     }
 
-    in_device_ = "default";
+    in_device_ = capture_device_.empty() ? "default" : capture_device_;
+    if (in_device_ == "default") {
+        std::cerr << "[crossfeed] ALSA warning: capturing from 'default' is usually a microphone, "
+                     "not the system mix. For system audio, load the snd-aloop kernel module, have "
+                     "applications play to hw:Loopback,1,0 and run with --alsa-in hw:Loopback,1,1.\n";
+    }
+
+    uint32_t capture_rate = sample_rate_;
+    uint32_t capture_frames = buffer_frames_;
+    uint32_t playback_rate = sample_rate_;
+    uint32_t playback_frames = buffer_frames_;
 
     if (snd_pcm_open(&capture_handle_, in_device_.c_str(), SND_PCM_STREAM_CAPTURE, 0) < 0) {
         std::cerr << "[crossfeed] ALSA: Failed to open capture device " << in_device_ << std::endl;
         return false;
     }
 
-    if (!set_hw_params(capture_handle_)) {
+    if (!set_hw_params(capture_handle_, capture_rate, capture_frames)) {
         std::cerr << "[crossfeed] ALSA: Failed to set capture hw params." << std::endl;
         snd_pcm_close(capture_handle_);
         capture_handle_ = nullptr;
@@ -92,7 +106,7 @@ bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32
         return false;
     }
 
-    if (!set_hw_params(playback_handle_)) {
+    if (!set_hw_params(playback_handle_, playback_rate, playback_frames)) {
         std::cerr << "[crossfeed] ALSA: Failed to set playback hw params." << std::endl;
         snd_pcm_close(playback_handle_);
         snd_pcm_close(capture_handle_);
@@ -100,6 +114,19 @@ bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32
         capture_handle_ = nullptr;
         return false;
     }
+
+    if (!alsa_rates_match(capture_rate, playback_rate)) {
+        std::cerr << "[crossfeed] ALSA: capture negotiated " << capture_rate << " Hz but playback "
+                  << playback_rate << " Hz. Refusing to run pitch-shifted; choose devices that "
+                     "share a rate or set --rate accordingly.\n";
+        snd_pcm_close(playback_handle_);
+        snd_pcm_close(capture_handle_);
+        playback_handle_ = nullptr;
+        capture_handle_ = nullptr;
+        return false;
+    }
+    sample_rate_ = playback_rate;
+    buffer_frames_ = playback_frames;
 
     dsp_->set_params(static_cast<float>(sample_rate_), dsp_->get_level_db(), dsp_->get_freq_hz(), dsp_->is_enabled());
     return true;

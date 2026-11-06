@@ -1,6 +1,7 @@
 #include "pulse_backend.hpp"
 #include <iostream>
 #include <cstring>
+#include <cctype>
 #include <chrono>
 #include <thread>
 #include <pulse/error.h>
@@ -126,7 +127,22 @@ std::vector<SinkDevice> PulseBackend::list_sinks() {
     return sinks;
 }
 
-
+// Index of the crossfeed virtual sink, or empty when it is not listed. Used so
+// only the streams this instance actually captured are ever moved — never
+// streams playing on unrelated devices.
+static std::string crossfeed_sink_index() {
+    FILE* fp = popen("pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'", "r");
+    if (!fp) return {};
+    char buf[64] = {0};
+    const bool read_ok = fgets(buf, sizeof(buf), fp) != nullptr;
+    pclose(fp);
+    if (!read_ok) return {};
+    std::string index = buf;
+    while (!index.empty() && std::isspace(static_cast<unsigned char>(index.back()))) index.pop_back();
+    for (char c : index)
+        if (!std::isdigit(static_cast<unsigned char>(c))) return {};
+    return index;
+}
 
 bool PulseBackend::load_null_sink() {
     // 1. Check if module-null-sink for crossfeed is already loaded
@@ -162,8 +178,20 @@ bool PulseBackend::load_null_sink() {
         return false;
     }
 
-    // 3. Move active sink inputs to crossfeed
-    run_sys_cmd("pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r id; do [ -n \"$id\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; done");
+    // 3. Migrate streams playing on other devices into crossfeed so ongoing
+    // audio is processed immediately. Streams already on crossfeed or on an
+    // intermediate filter sink (EasyEffects) are never touched.
+    const std::string cf_idx = crossfeed_sink_index();
+    if (cf_idx.empty()) {
+        std::cerr << "[crossfeed] Crossfeed sink not listed; leaving stream routing untouched.\n";
+        return true;
+    }
+    std::string init_move_cmd =
+        "ee_idx=$(pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'); "
+        "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
+        "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" != \"" + cf_idx + "\" ] && [ \"$s_idx\" != \"$ee_idx\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; "
+        "done";
+    run_sys_cmd(init_move_cmd);
 
     // 4. Set crossfeed as default sink
     run_sys_cmd("pactl set-default-sink crossfeed 2>/dev/null");
@@ -181,8 +209,18 @@ void PulseBackend::unload_null_sink() {
         restore_sink = active_target_;
     }
     if (!restore_sink.empty() && !is_self(restore_sink)) {
-        std::string move_cmd = "pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r id; do [ -n \"$id\" ] && pactl move-sink-input \"$id\" \"" + restore_sink + "\" 2>/dev/null; done";
-        run_sys_cmd(move_cmd);
+        // Restore only the streams this instance moved onto crossfeed; other
+        // devices' playback must not be hijacked on teardown.
+        const std::string cf_idx = crossfeed_sink_index();
+        if (cf_idx.empty()) {
+            std::cerr << "[crossfeed] Crossfeed sink already unlisted; sink inputs left in place.\n";
+        } else {
+            std::string move_cmd =
+                "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
+                "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" = \"" + cf_idx + "\" ] && pactl move-sink-input \"$id\" \"" + restore_sink + "\" 2>/dev/null; "
+                "done";
+            run_sys_cmd(move_cmd);
+        }
         std::string def_cmd = "pactl set-default-sink \"" + restore_sink + "\" 2>/dev/null";
         run_sys_cmd(def_cmd);
     }
@@ -345,6 +383,7 @@ bool PulseBackend::run() {
     std::vector<float> out_buf(buffer_frames_ * 2);
     const size_t bytes = buffer_frames_ * sizeof(float) * 2;
 
+    int blocks = 0;
     while (!stop_requested_.load()) {
         if (pa_simple_read(rec_stream_, in_buf.data(), bytes, &error) < 0) {
             if (running_.load()) {
@@ -361,7 +400,23 @@ bool PulseBackend::run() {
             }
             break;
         }
+        // Poll both streams' reported latency every ~10 blocks (500 ms at
+        // 256/48k): worker thread, control-side only, sum of both paths.
+        if (++blocks % 10 == 0) {
+            pa_usec_t capture_us = 0, playback_us = 0;
+            int latency_error = 0;
+            capture_us = pa_simple_get_latency(rec_stream_, &latency_error);
+            const bool capture_ok = capture_us != static_cast<pa_usec_t>(-1);
+            playback_us = capture_ok ? pa_simple_get_latency(play_stream_, &latency_error) : 0;
+            const bool playback_ok = playback_us != static_cast<pa_usec_t>(-1);
+            reported_latency_us_.store(
+                capture_ok && playback_ok && capture_us + playback_us <= 0xFFFFFFFFu
+                    ? static_cast<uint32_t>(capture_us + playback_us)
+                    : 0,
+                std::memory_order_relaxed);
+        }
     }
+    reported_latency_us_.store(0, std::memory_order_relaxed);
 
     running_.store(false);
     cleanup();

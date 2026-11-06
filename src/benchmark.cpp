@@ -9,6 +9,8 @@
 
 namespace crossfeed {
 
+static bool json_mode = false;
+
 static void bench_rate(float rate, size_t frames, bool decay, bool changes, bool comparing = false) {
     CrossfeedDSP dsp;
     dsp.set_params(rate, -10.0f, 700.0f, true);
@@ -38,6 +40,12 @@ static void bench_rate(float rate, size_t frames, bool decay, bool changes, bool
         elapsed += seconds;
         worst = std::max(worst, seconds);
     }
+    if (json_mode) {
+        // The gate metric: steady-state mean at 48 kHz / 256 frames.
+        if (!decay && !changes && !comparing && rate == 48000.f && frames == 256)
+            std::cout << "{\"steady_us_48k_256\":" << elapsed / blocks * 1e6 << "}\n";
+        return;
+    }
     std::cout << std::fixed << std::setprecision(0) << "  " << rate << " Hz, " << frames
               << " frames, " << (comparing ? "compare" : decay ? "decay  " : changes ? "changes" : "steady ")
               << std::setprecision(2) << ": mean " << elapsed / blocks * 1e6
@@ -45,7 +53,15 @@ static void bench_rate(float rate, size_t frames, bool decay, bool changes, bool
               << (elapsed / blocks) / (frames / rate) * 100.0 << "% of quantum on average\n";
 }
 
-void run_benchmark() {
+void run_benchmark(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--json") json_mode = true;
+    if (json_mode) {
+        // Gate metric only; identical measurement loop to the human report.
+        const size_t frames = 256;
+        bench_rate(48000.f, frames, false, false);
+        return;
+    }
     std::cout << "Crossfeed DSP callback computation benchmark\n";
     for (float rate : {44100.f, 48000.f, 96000.f, 192000.f}) {
         const size_t frames = rate >= 192000 ? 1024 : rate >= 96000 ? 512 : 256;

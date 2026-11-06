@@ -86,7 +86,7 @@ bool CrossfeedDSP::set_params(float sample_rate, float level_db, float freq_hz, 
 bool CrossfeedDSP::set_all_params(float sample_rate, float level_db, float freq_hz,
                                   float delay_us, float phase_apf_hz, float center_trim_db,
                                   float shadow_hz, bool advanced_effects, bool enabled,
-                                  bool limiter) {
+                                  bool limiter, bool legacy_voicing) {
     if (!valid_sample_rate(sample_rate)) return false;
     std::lock_guard<std::mutex> lock(write_mutex_);
     auto p = requested_params_;
@@ -100,6 +100,7 @@ bool CrossfeedDSP::set_all_params(float sample_rate, float level_db, float freq_
     p.advanced_effects = advanced_effects;
     p.enabled = enabled;
     p.limiter = limiter;
+    p.legacy_voicing = legacy_voicing;
     return publish_locked(p);
 }
 
@@ -208,10 +209,21 @@ void CrossfeedDSP::recompute_coeffs(FilterParams& params) {
     params.gain2 = std::pow(10.0f, params.level_db / 20.0f);
     params.trim_linear = std::pow(10.0f, params.center_trim_db / 20.0f);
     params.delay_samples = (params.delay_us / 1000000.0f) * params.sample_rate;
+    // Legacy keeps the exact historical computation (bit-identical output).
+    // Flat-mono: direct path is a flat tap, and the cross gain is capped so
+    // the mono sum stays within +-1.5 dB of unity for ANY cross-path phase
+    // (delay, APF, shadow) by the triangle inequality: |1 + X| in
+    // [1-x, 1+x] with x <= FLAT_MONO_MAX_CROSS.
+    params.cross_gain = params.legacy_voicing
+        ? params.gain2
+        : std::min(params.gain2, FLAT_MONO_MAX_CROSS);
 
-    double dir_gain_db = FULL_DIR_GAIN * (params.gain2 / FULL_GAIN2);
-
-    compute_lowshelf(params.dir_coeffs, params.sample_rate, params.freq_hz, 0.7071f, dir_gain_db);
+    if (params.legacy_voicing) {
+        double dir_gain_db = FULL_DIR_GAIN * (params.gain2 / FULL_GAIN2);
+        compute_lowshelf(params.dir_coeffs, params.sample_rate, params.freq_hz, 0.7071f, dir_gain_db);
+    } else {
+        params.dir_coeffs = BiquadCoeffs{}; // Flat direct tap, decoupled from blend.
+    }
     compute_lowpass(params.cross_coeffs, params.sample_rate, params.freq_hz, 0.5f);
     compute_allpass(params.apf_coeffs, params.sample_rate, params.phase_apf_hz, 0.7071f);
     compute_lowpass(params.shadow_coeffs, params.sample_rate, params.shadow_hz, 0.7071f);
@@ -330,11 +342,11 @@ void CrossfeedDSP::Engine::process(float l, float r, float& out_l, float& out_r)
         const float trim = params.advanced_effects ? params.trim_linear : 1.0f;
         out_l = l * trim; out_r = r * trim;
     } else if (params.advanced_effects) {
-        out_l = (dl + params.gain2 * delay_r.read(delay_samples)) * params.trim_linear;
-        out_r = (dr + params.gain2 * delay_l.read(delay_samples)) * params.trim_linear;
+        out_l = (dl + params.cross_gain * delay_r.read(delay_samples)) * params.trim_linear;
+        out_r = (dr + params.cross_gain * delay_l.read(delay_samples)) * params.trim_linear;
     } else {
-        out_l = dl + params.gain2 * cr;
-        out_r = dr + params.gain2 * cl;
+        out_l = dl + params.cross_gain * cr;
+        out_r = dr + params.cross_gain * cl;
     }
 }
 
@@ -356,6 +368,25 @@ bool CrossfeedDSP::begin_block() noexcept {
         started_ = false;
         fade_remaining_ = 0;
         return false;
+    }
+    if (input_reset_pending_) {
+        // Sanitization keeps new poison out of the filters; any state the bad
+        // data already reached is cleared once, at a block boundary, without
+        // disturbing an ongoing fade's parameters.
+        input_reset_pending_ = false;
+        engines_[active_engine_].reset(engines_[active_engine_].params);
+        engines_[1 - active_engine_].reset(engines_[1 - active_engine_].params);
+    }
+    if (limiter_config_rate_ != pending_params_.sample_rate || reset)
+        configure_limiter(pending_params_.sample_rate);
+    if (pending_params_.limiter != limiter_on_) {
+        // A fresh enable starts from unity gain with an empty hold; rings stay
+        // warm, so a peak that entered just before enabling may pass through.
+        limiter_on_ = pending_params_.limiter;
+        if (limiter_on_) {
+            lim_env_ = 1.0f;
+            lim_hold_.reset();
+        }
     }
     auto& current = engines_[active_engine_];
     if (!started_ || reset || current.params.sample_rate != pending_params_.sample_rate) {
@@ -382,6 +413,24 @@ bool CrossfeedDSP::begin_block() noexcept {
     return true;
 }
 
+void CrossfeedDSP::configure_limiter(float sample_rate) noexcept {
+    unsigned lookahead = static_cast<unsigned>(sample_rate * LIMITER_LOOKAHEAD_SECONDS);
+    if (lookahead < 1) lookahead = 1;
+    lim_ring_l_.configure(lookahead);
+    lim_ring_r_.configure(lookahead);
+    lim_hold_.configure(lookahead);
+    lim_ring_l_.reset();
+    lim_ring_r_.reset();
+    // The hold turns a crest into a step L samples early; one one-pole with
+    // k/L per sample converges as e^-k, so k = 18 leaves ~1e-8 of the step
+    // by the time the crest emerges — no exp/pow on the audio thread.
+    const float attack = 18.0f / static_cast<float>(lookahead);
+    lim_attack_coef_ = attack < 1.0f ? attack : 1.0f;
+    const float release = sample_rate * LIMITER_RELEASE_SECONDS;
+    lim_release_coef_ = release > 1.0f ? 1.0f / release : 1.0f;
+    limiter_config_rate_ = sample_rate;
+}
+
 void CrossfeedDSP::process_sample(float l, float r, float& out_l, float& out_r) noexcept {
     engines_[active_engine_].process(l, r, out_l, out_r);
     const float gain = engines_[active_engine_].params.preamp_linear;
@@ -397,19 +446,22 @@ void CrossfeedDSP::process_sample(float l, float r, float& out_l, float& out_r) 
         out_r += mix * (next_r - out_r);
         if (--fade_remaining_ == 0) active_engine_ = 1 - active_engine_;
     }
-    if (engines_[active_engine_].params.limiter) {
-        constexpr float T = 0.95f; // -0.45 dBFS knee threshold
-        constexpr float S = 1.0f - T; // 0.05f
-        const float al = std::abs(out_l);
-        if (al > T) {
-            const float dl = al - T;
-            out_l = (out_l > 0.0f ? 1.0f : -1.0f) * (T + S * (dl / (S + dl)));
-        }
-        const float ar = std::abs(out_r);
-        if (ar > T) {
-            const float dr = ar - T;
-            out_r = (out_r > 0.0f ? 1.0f : -1.0f) * (T + S * (dr / (S + dr)));
-        }
+    // Stereo-linked lookahead limiter on the post-mix signal (after fades and
+    // preamp, so crossfading engines sum before limiting). The delayed samples
+    // meet the current, fully-converged envelope: the attack window matches
+    // the lookahead, so a peak's required gain is reached before it emerges.
+    // Rings stay warm even while the stage is off; only envelope math is gated.
+    const float lim_delayed_l = lim_ring_l_.process(out_l);
+    const float lim_delayed_r = lim_ring_r_.process(out_r);
+    if (limiter_on_) {
+        const float link = std::max(std::abs(out_l), std::abs(out_r));
+        const float hold = lim_hold_.process(link);
+        const float required = hold > LIMITER_CEILING_LINEAR ? LIMITER_CEILING_LINEAR / hold : 1.0f;
+        const float coef = required < lim_env_ ? lim_attack_coef_ : lim_release_coef_;
+        lim_env_ += (required - lim_env_) * coef;
+        if (lim_env_ < block_limiter_gain_) block_limiter_gain_ = lim_env_;
+        out_l = lim_delayed_l * lim_env_;
+        out_r = lim_delayed_r * lim_env_;
     }
 }
 
@@ -417,9 +469,17 @@ void CrossfeedDSP::process_interleaved(const float* in, float* out, size_t frame
     if (frames == 0) return;
     ScopedDenormals denormals;
     block_input_peak_ = block_output_peak_ = 0;
+    block_in_l_ = block_in_r_ = block_out_l_ = block_out_r_ = 0;
+    block_tp_in_ = block_tp_out_ = 0;
+    block_rms_sum_ = 0;
+    block_frames_ = 0;
+    block_limiter_gain_ = 1.0f;
+    block_input_invalid_ = false;
     const bool ready = begin_block();
     for (size_t i = 0; i < frames; ++i) {
-        const float l = in[2 * i], r = in[2 * i + 1];
+        float l = in[2 * i], r = in[2 * i + 1];
+        if (!std::isfinite(l)) { l = 0.0f; block_input_invalid_ = true; }
+        if (!std::isfinite(r)) { r = 0.0f; block_input_invalid_ = true; }
         if (ready) process_sample(l, r, out[2 * i], out[2 * i + 1]);
         else { out[2 * i] = l; out[2 * i + 1] = r; }
         meter_sample(l, r, out[2 * i], out[2 * i + 1]);
@@ -431,9 +491,17 @@ void CrossfeedDSP::process_planar(const float* in_l, const float* in_r, float* o
     if (frames == 0) return;
     ScopedDenormals denormals;
     block_input_peak_ = block_output_peak_ = 0;
+    block_in_l_ = block_in_r_ = block_out_l_ = block_out_r_ = 0;
+    block_tp_in_ = block_tp_out_ = 0;
+    block_rms_sum_ = 0;
+    block_frames_ = 0;
+    block_limiter_gain_ = 1.0f;
+    block_input_invalid_ = false;
     const bool ready = begin_block();
     for (size_t i = 0; i < frames; ++i) {
-        const float l = in_l[i], r = in_r[i];
+        float l = in_l[i], r = in_r[i];
+        if (!std::isfinite(l)) { l = 0.0f; block_input_invalid_ = true; }
+        if (!std::isfinite(r)) { r = 0.0f; block_input_invalid_ = true; }
         if (ready) process_sample(l, r, out_l[i], out_r[i]);
         else { out_l[i] = l; out_r[i] = r; }
         meter_sample(l, r, out_l[i], out_r[i]);
@@ -444,7 +512,8 @@ void CrossfeedDSP::process_planar(const float* in_l, const float* in_r, float* o
 bool CrossfeedDSP::same_sound(const FilterParams& a, const FilterParams& b) noexcept {
     return a.level_db == b.level_db && a.freq_hz == b.freq_hz && a.delay_us == b.delay_us &&
         a.phase_apf_hz == b.phase_apf_hz && a.center_trim_db == b.center_trim_db &&
-        a.shadow_hz == b.shadow_hz && a.advanced_effects == b.advanced_effects && a.limiter == b.limiter;
+        a.shadow_hz == b.shadow_hz && a.advanced_effects == b.advanced_effects &&
+        a.limiter == b.limiter && a.legacy_voicing == b.legacy_voicing;
 }
 
 bool CrossfeedDSP::set_snapshot(FilterParams params) {
@@ -494,9 +563,57 @@ ListeningStatus CrossfeedDSP::get_listening_status() const {
     return meter_buffers_[meter_read_];
 }
 
+// Catmull-Rom interpolation between p1..p2 with neighbors p0/p3; can overshoot
+// the endpoints, which is exactly what a cheap true-peak estimate needs.
+static inline float catmull_rom(float p0, float p1, float p2, float p3, float t) noexcept {
+    const float t2 = t * t, t3 = t2 * t;
+    return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
+                   (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                   (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+}
+
 void CrossfeedDSP::meter_sample(float l, float r, float out_l, float out_r) noexcept {
     const float input = std::max(std::abs(l), std::abs(r));
     const float output = std::max(std::abs(out_l), std::abs(out_r));
+    if (std::abs(l) > block_in_l_) block_in_l_ = std::abs(l);
+    if (std::abs(r) > block_in_r_) block_in_r_ = std::abs(r);
+    if (std::abs(out_l) > block_out_l_) block_out_l_ = std::abs(out_l);
+    if (std::abs(out_r) > block_out_r_) block_out_r_ = std::abs(out_r);
+    block_rms_sum_ += static_cast<double>(out_l) * out_l + static_cast<double>(out_r) * out_r;
+    ++block_frames_;
+    // True-peak: Catmull-Rom midpoints between the last two samples of each
+    // channel pair (3 of 4 phases; phase 0 is the sample itself). The kernel
+    // can overshoot its endpoints, which linear interpolation never does.
+    if (tp_hist_fill_ < 4) {
+        tp_hist_in_[tp_hist_fill_] = std::abs(l) > std::abs(r) ? l : r;
+        tp_hist_out_[tp_hist_fill_] = std::abs(out_l) > std::abs(out_r) ? out_l : out_r;
+        ++tp_hist_fill_;
+        if (tp_hist_fill_ == 4) {
+            block_tp_in_ = std::max(block_tp_in_, std::max(std::abs(tp_hist_in_[1]), std::abs(tp_hist_in_[2])));
+            block_tp_out_ = std::max(block_tp_out_, std::max(std::abs(tp_hist_out_[1]), std::abs(tp_hist_out_[2])));
+        }
+        return;
+    }
+    tp_hist_in_[0] = tp_hist_in_[1];
+    tp_hist_in_[1] = tp_hist_in_[2];
+    tp_hist_in_[2] = tp_hist_in_[3];
+    tp_hist_in_[3] = std::abs(l) > std::abs(r) ? l : r;
+    tp_hist_out_[0] = tp_hist_out_[1];
+    tp_hist_out_[1] = tp_hist_out_[2];
+    tp_hist_out_[2] = tp_hist_out_[3];
+    tp_hist_out_[3] = std::abs(out_l) > std::abs(out_r) ? out_l : out_r;
+    block_tp_in_ = std::max(block_tp_in_, std::abs(tp_hist_in_[2]));
+    block_tp_out_ = std::max(block_tp_out_, std::abs(tp_hist_out_[2]));
+    for (int phase = 1; phase <= 3; ++phase) {
+        const float t = phase * 0.25f;
+        block_tp_in_ = std::max(block_tp_in_,
+            std::abs(catmull_rom(tp_hist_in_[0], tp_hist_in_[1], tp_hist_in_[2], tp_hist_in_[3], t)));
+        block_tp_out_ = std::max(block_tp_out_,
+            std::abs(catmull_rom(tp_hist_out_[0], tp_hist_out_[1], tp_hist_out_[2], tp_hist_out_[3], t)));
+    }
+    // Clip flagging uses the true-peak estimate: inter-sample overs count.
+    meters_.input_clip |= block_tp_in_ >= 1.0f;
+    meters_.output_clip |= block_tp_out_ >= 1.0f;
     if (std::isfinite(input)) block_input_peak_ = std::max(block_input_peak_, input);
     if (std::isfinite(output)) block_output_peak_ = std::max(block_output_peak_, output);
     meters_.input_clip |= input >= 1 || !std::isfinite(l) || !std::isfinite(r);
@@ -506,8 +623,29 @@ void CrossfeedDSP::meter_sample(float l, float r, float out_l, float out_r) noex
 void CrossfeedDSP::publish_meters() noexcept {
     meters_.input_peak = block_input_peak_;
     meters_.output_peak = block_output_peak_;
+    meters_.limiter_gain = block_limiter_gain_;
+    meters_.in_l = block_in_l_;
+    meters_.in_r = block_in_r_;
+    meters_.out_l = block_out_l_;
+    meters_.out_r = block_out_r_;
+    meters_.tp_in = block_tp_in_;
+    meters_.tp_out = block_tp_out_;
+    if (block_frames_ > 0) {
+        const float mean = static_cast<float>(block_rms_sum_ / block_frames_);
+        meters_.rms_out = std::sqrt(mean);
+    } else {
+        meters_.rms_out = 0.0f;
+    }
     meters_.input_hold = std::max(meters_.input_hold, block_input_peak_);
     meters_.output_hold = std::max(meters_.output_hold, block_output_peak_);
+    meters_.hold_in_l = std::max(meters_.hold_in_l, block_in_l_);
+    meters_.hold_in_r = std::max(meters_.hold_in_r, block_in_r_);
+    meters_.hold_out_l = std::max(meters_.hold_out_l, block_out_l_);
+    meters_.hold_out_r = std::max(meters_.hold_out_r, block_out_r_);
+    if (block_input_invalid_) {
+        meters_.input_invalid = true;
+        input_reset_pending_ = true;
+    }
     meter_buffers_[meter_write_] = meters_;
     meter_write_ = meter_exchange_.exchange(meter_write_ | DIRTY, std::memory_order_acq_rel) & ~DIRTY;
 }

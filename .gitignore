@@ -13,6 +13,7 @@ scratch/
 # Agent handoff instructions and local walkthrough docs
 AGENTS.md
 docs/
+plans/
 
 # Experimental Android port (tracked on experimental/android-crossfeed only)
 android/

@@ -29,6 +29,15 @@ inline const CrossfeedPreset g_presets[] = {
     {"jm1", "JM-1 Diffuse", "JM-1 Diffuse — optimized for B&K 5128 diffuse-field / pinna-bypassing IEMs", -10.0f, 750.0f, 260.0f, 1600.0f, -1.2f, 3600.0f},
 };
 
+// Flat-mono voicing (legacy_voicing = false), measured with
+// scripts/verify_flat_mono.py against the steady-state mono (L+R) response.
+// Worst deviation from the band center, 100 Hz - 10 kHz, identical at
+// 44.1/48/96/192 kHz (rate-independent by construction):
+//   meier     +-0.97 dB   chumoy   +-0.98 dB   bs2b     +-1.00 dB
+//   linkwitz  +-1.13 dB   studio   +-1.04 dB   jm1      +-1.01 dB
+// The bound is +-1.5 dB by the triangle inequality (cross gain capped at
+// FLAT_MONO_MAX_CROSS); legacy voicing is untouched and remains the default.
+
 inline const CrossfeedPreset* find_preset(const std::string& query) {
     auto normalize = [](const std::string& str) -> std::string {
         std::string res;

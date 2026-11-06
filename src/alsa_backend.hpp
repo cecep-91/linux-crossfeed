@@ -7,6 +7,13 @@
 
 namespace crossfeed {
 
+// A capture/playback pair is usable only when both handles negotiated the
+// exact same rate; anything else pitch-shifts the audio silently. Header-only
+// so tests can verify it without linking libasound.
+inline bool alsa_rates_match(uint32_t capture_rate, uint32_t playback_rate) noexcept {
+    return capture_rate != 0 && capture_rate == playback_rate;
+}
+
 class AlsaBackend : public AudioBackend {
 public:
     AlsaBackend();
@@ -15,6 +22,7 @@ public:
     bool init(CrossfeedDSP* dsp, const std::string& target_sink, uint32_t sample_rate, uint32_t buffer_frames) override;
     bool run() override;
     void stop() override;
+    void configure_capture(const std::string& device) override;
 
     std::string get_backend_name() const override { return "ALSA Direct PCM"; }
     std::string get_active_target() const override { return out_device_; }
@@ -25,10 +33,11 @@ public:
     std::vector<SinkDevice> list_sinks() override;
 
 private:
-    bool set_hw_params(snd_pcm_t* pcm);
+    bool set_hw_params(snd_pcm_t* pcm, uint32_t& rate, uint32_t& frames);
     void cleanup();
 
     CrossfeedDSP* dsp_ = nullptr;
+    std::string capture_device_ = "default";
     std::string in_device_ = "default";
     std::string out_device_ = "default";
     uint32_t sample_rate_ = 48000;

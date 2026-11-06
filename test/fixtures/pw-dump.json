@@ -1,0 +1,218 @@
+[
+ {
+  "id": 100,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "crossfeed",
+    "media.class": "Audio/Sink"
+   }
+  }
+ },
+ {
+  "id": 500,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 100,
+    "port.name": "playback_FL",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 501,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 100,
+    "port.name": "playback_FR",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 502,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 100,
+    "port.name": "monitor_FL",
+    "port.direction": "out"
+   }
+  }
+ },
+ {
+  "id": 503,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 100,
+    "port.name": "monitor_FR",
+    "port.direction": "out"
+   }
+  }
+ },
+ {
+  "id": 101,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "crossfeed-dsp",
+    "media.class": "Audio/DSP"
+   }
+  }
+ },
+ {
+  "id": 504,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 101,
+    "port.name": "in_FL",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 505,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 101,
+    "port.name": "in_FR",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 506,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 101,
+    "port.name": "out_FL",
+    "port.direction": "out"
+   }
+  }
+ },
+ {
+  "id": 507,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 101,
+    "port.name": "out_FR",
+    "port.direction": "out"
+   }
+  }
+ },
+ {
+  "id": 102,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "player",
+    "media.class": "Audio/Sink"
+   }
+  }
+ },
+ {
+  "id": 508,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 102,
+    "port.name": "out_FL",
+    "port.direction": "out"
+   }
+  }
+ },
+ {
+  "id": 509,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 102,
+    "port.name": "out_FR",
+    "port.direction": "out"
+   }
+  }
+ },
+ {
+  "id": 103,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "analog.speaker",
+    "media.class": "Audio/Sink"
+   }
+  }
+ },
+ {
+  "id": 510,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 103,
+    "port.name": "playback_FL",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 511,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 103,
+    "port.name": "playback_FR",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 104,
+  "type": "PipeWire:Interface:Node",
+  "info": {
+   "props": {
+    "node.name": "usb.dac",
+    "media.class": "Audio/Sink"
+   }
+  }
+ },
+ {
+  "id": 512,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 104,
+    "port.name": "playback_FL",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 513,
+  "type": "PipeWire:Interface:Port",
+  "info": {
+   "props": {
+    "node.id": 104,
+    "port.name": "playback_FR",
+    "port.direction": "in"
+   }
+  }
+ },
+ {
+  "id": 990,
+  "type": "PipeWire:Interface:Metadata",
+  "metadata": [
+   {
+    "key": "default.audio.sink",
+    "value": {
+     "name": "usb.dac"
+    }
+   }
+  ]
+ }
+]

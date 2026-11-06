@@ -1,5 +1,6 @@
 CXX ?= g++
 CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra -fno-math-errno -fno-trapping-math -pthread
+VERSION ?= 2.8.0
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
@@ -18,14 +19,20 @@ ALSA_CFLAGS := $(shell $(PKG_CONFIG) --cflags alsa 2>/dev/null || echo "")
 GTK_LIBS := $(shell $(PKG_CONFIG) --libs gtk+-3.0 ayatana-appindicator3-0.1 2>/dev/null || echo "-lgtk-3 -layatana-appindicator3")
 GTK_CFLAGS := $(shell $(PKG_CONFIG) --cflags gtk+-3.0 ayatana-appindicator3-0.1 2>/dev/null || echo "-I/usr/include/gtk-3.0")
 
-ALL_CFLAGS := $(CXXFLAGS) $(PW_CFLAGS) $(PULSE_CFLAGS) $(ALSA_CFLAGS) $(GTK_CFLAGS) -MMD -MP
+ALL_CFLAGS := $(CXXFLAGS) $(PW_CFLAGS) $(PULSE_CFLAGS) $(ALSA_CFLAGS) $(GTK_CFLAGS) \
+	-DCROSSFEED_VERSION='"$(VERSION)"' -MMD -MP
 ALL_LIBS := $(PW_LIBS) $(PULSE_LIBS) $(ALSA_LIBS) $(GTK_LIBS) -pthread
 
 SRCS = src/main.cpp \
        src/dsp.cpp \
        src/config.cpp \
+       src/protocol.cpp \
        src/ipc.cpp \
        src/gui.cpp \
+       src/ui/window.cpp \
+       src/ui/listening.cpp \
+       src/ui/library.cpp \
+       src/ui/response.cpp \
        src/audio_backend.cpp \
        src/pipewire_backend.cpp \
        src/pulse_backend.cpp \
@@ -73,29 +80,34 @@ bin:
 	mkdir -p bin
 
 TEST_TARGET = bin/test_dsp
-TEST_SRCS = test/test_dsp.cpp src/dsp.cpp src/config.cpp
+TEST_SRCS = test/test_dsp.cpp src/dsp.cpp src/config.cpp src/protocol.cpp
 
-test: $(TEST_TARGET) bin/test_ipc bin/test_response bin/test_listening
+test: $(TEST_TARGET) bin/test_ipc bin/test_response bin/test_listening bin/test_protocol
 	./$(TEST_TARGET)
 	./bin/test_ipc
 	./bin/test_response
 	./bin/test_listening
+	./bin/test_protocol
 
 
-bin/test_listening: test/test_listening.cpp src/dsp.cpp src/config.cpp $(wildcard src/*.hpp) Makefile | bin
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_listening.cpp src/dsp.cpp src/config.cpp -o $@
+bin/test_listening: test/test_listening.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_listening.cpp src/dsp.cpp src/config.cpp src/protocol.cpp -o $@
 
-bin/test_listening_sanitize: test/test_listening.cpp src/dsp.cpp src/config.cpp $(wildcard src/*.hpp) Makefile | bin
-	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -Isrc test/test_listening.cpp src/dsp.cpp src/config.cpp -o $@
+bin/test_listening_sanitize: test/test_listening.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
+	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -Isrc test/test_listening.cpp src/dsp.cpp src/config.cpp src/protocol.cpp -o $@
 
-bin/test_listening_tsan: test/test_listening.cpp src/dsp.cpp src/config.cpp $(wildcard src/*.hpp) Makefile | bin
-	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=thread -fno-omit-frame-pointer -Isrc test/test_listening.cpp src/dsp.cpp src/config.cpp -o $@
+bin/test_listening_tsan: test/test_listening.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
+	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=thread -fno-omit-frame-pointer -Isrc test/test_listening.cpp src/dsp.cpp src/config.cpp src/protocol.cpp -o $@
+
+bin/test_protocol: test/test_protocol.cpp src/protocol.cpp src/protocol.hpp test/fixtures/status.json Makefile | bin
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_protocol.cpp src/protocol.cpp -o $@
 
 bin/test_response: test/test_response.cpp src/dsp.cpp src/dsp.hpp src/response.hpp src/presets.hpp src/audio_math.hpp Makefile | bin
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_response.cpp src/dsp.cpp -o $@
 
-bin/test_gui: test/test_gui.cpp src/gui.cpp src/gui_listening.inc src/ipc.cpp src/dsp.cpp src/config.cpp $(wildcard src/*.hpp) Makefile | bin
-	$(CXX) $(CXXFLAGS) $(GTK_CFLAGS) $(LDFLAGS) -Isrc test/test_gui.cpp src/ipc.cpp src/dsp.cpp src/config.cpp $(GTK_LIBS) -o $@
+GUI_SRCS = src/gui.cpp src/ui/window.cpp src/ui/listening.cpp src/ui/library.cpp src/ui/response.cpp
+bin/test_gui: test/test_gui.cpp $(GUI_SRCS) src/gui_app.hpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
+	$(CXX) $(CXXFLAGS) $(GTK_CFLAGS) $(LDFLAGS) -Isrc test/test_gui.cpp $(GUI_SRCS) src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(GTK_LIBS) -o $@
 
 # Use xvfb-run -a make test-gui on a headless machine. Preview mode never
 # contacts the audio engine. GTK_THEME can select Adwaita, Adwaita:dark or Breeze.
@@ -103,8 +115,8 @@ bin/test_gui: test/test_gui.cpp src/gui.cpp src/gui_listening.inc src/ipc.cpp sr
 test-gui: bin/test_gui
 	./bin/test_gui
 
-bin/test_ipc: test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp $(wildcard src/*.hpp) Makefile | bin
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp -o $@
+bin/test_ipc: test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp -o $@
 
 bin/test_rt: test/test_rt.cpp src/dsp.cpp src/dsp.hpp src/audio_math.hpp Makefile | bin
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_rt.cpp src/dsp.cpp -Wl,--wrap=pthread_mutex_lock -o $@
@@ -116,12 +128,16 @@ test-rt: bin/test_rt
 test-cli: $(TARGET)
 	python3 test/test_cli.py
 
-bin/test_pipewire_routing: test/pipewire_routing_driver.cpp src/pipewire_backend.cpp src/pipewire_backend.hpp src/audio_backend.hpp src/dsp.cpp src/dsp.hpp Makefile | bin
-	$(CXX) $(CXXFLAGS) $(PW_CFLAGS) $(LDFLAGS) -Isrc test/pipewire_routing_driver.cpp src/pipewire_backend.cpp src/dsp.cpp $(PW_LIBS) -o $@
+bin/test_pipewire_routing: test/pipewire_routing_driver.cpp src/pipewire_backend.cpp src/pipewire_backend.hpp src/audio_backend.hpp src/dsp.cpp src/dsp.hpp src/protocol.cpp src/protocol.hpp Makefile | bin
+	$(CXX) $(CXXFLAGS) $(PW_CFLAGS) $(LDFLAGS) -Isrc test/pipewire_routing_driver.cpp src/pipewire_backend.cpp src/dsp.cpp src/protocol.cpp $(PW_LIBS) -o $@
 
-test-routing: $(TARGET) bin/test_pipewire_routing
+bin/test_pulse_routing: test/pulse_routing_driver.cpp src/pulse_backend.cpp src/pulse_backend.hpp src/audio_backend.hpp src/dsp.cpp src/dsp.hpp Makefile | bin
+	$(CXX) $(CXXFLAGS) $(PULSE_CFLAGS) $(LDFLAGS) -Isrc test/pulse_routing_driver.cpp src/pulse_backend.cpp src/dsp.cpp $(PULSE_LIBS) -o $@
+
+test-routing: $(TARGET) bin/test_pipewire_routing bin/test_pulse_routing
 	python3 test/test_pipewire_lifecycle.py
 	python3 test/test_pipewire_routing.py
+	python3 test/test_pulse_fake.py
 
 $(TEST_TARGET): $(TEST_SRCS) $(wildcard src/*.hpp) Makefile | bin
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc $(TEST_SRCS) -o $@
@@ -129,8 +145,8 @@ $(TEST_TARGET): $(TEST_SRCS) $(wildcard src/*.hpp) Makefile | bin
 bin/test_dsp_tsan: $(TEST_SRCS) $(wildcard src/*.hpp) Makefile | bin
 	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=thread -fno-omit-frame-pointer -Isrc $(TEST_SRCS) -o $@
 
-bin/test_ipc_tsan: test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp $(wildcard src/*.hpp) Makefile | bin
-	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=thread -fno-omit-frame-pointer -Isrc test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp -o $@
+bin/test_ipc_tsan: test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
+	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=thread -fno-omit-frame-pointer -Isrc test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp -o $@
 
 test-tsan: bin/test_dsp_tsan bin/test_ipc_tsan bin/test_listening_tsan
 	./bin/test_dsp_tsan
@@ -140,8 +156,8 @@ test-tsan: bin/test_dsp_tsan bin/test_ipc_tsan bin/test_listening_tsan
 bin/test_dsp_sanitize: $(TEST_SRCS) $(wildcard src/*.hpp) Makefile | bin
 	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -Isrc $(TEST_SRCS) -o $@
 
-bin/test_ipc_sanitize: test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp $(wildcard src/*.hpp) Makefile | bin
-	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -Isrc test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp -o $@
+bin/test_ipc_sanitize: test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
+	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -Isrc test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp -o $@
 
 test-sanitize: bin/test_dsp_sanitize bin/test_ipc_sanitize bin/test_listening_sanitize
 	./bin/test_dsp_sanitize
@@ -168,6 +184,12 @@ xbps: $(TARGET)
 
 pkg: $(TARGET)
 	bash ./scripts/package.sh all
+
+# Fails the build on a >2x steady-state regression vs the checked-in baseline.
+# Absolute numbers are machine-class specific; see test/check_perf.py.
+.PHONY: test-perf
+test-perf: $(TARGET)
+	python3 test/check_perf.py
 
 check-update:
 	@bash ./scripts/update.sh --check

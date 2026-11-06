@@ -33,7 +33,7 @@ inline StereoResponse response_at(const FilterParams& p, double frequency) {
         return (double(c.b0) + double(c.b1) * z + double(c.b2) * z * z) /
                (1.0 + double(c.a1) * z + double(c.a2) * z * z);
     };
-    StereoResponse response{biquad(p.dir_coeffs), double(p.gain2) * biquad(p.cross_coeffs)};
+    StereoResponse response{biquad(p.dir_coeffs), double(p.cross_gain) * biquad(p.cross_coeffs)};
     if (p.advanced_effects) {
         const double delay = p.delay_samples <= 0.001f ? 0.0 : p.delay_samples;
         const double integral = std::floor(delay), fraction = delay - integral;

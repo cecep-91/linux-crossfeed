@@ -14,7 +14,7 @@
 
 Crossfeed blends a filtered portion of each stereo channel into the opposite ear, reducing extreme left/right separation in headphone listening. One C++17 executable provides the audio engine, GTK3 controls, tray menu, and CLI, with PipeWire, PulseAudio, and ALSA backends.
 
-**Version 2.7.0** introduces real-time lock-free DSP parameter triple-buffering, PipeWire link management loop optimizations, hardened IPC socket security with peer validation, extended characterization test suites, and clean updater shutdown handling. See the [release notes](RELEASE_NOTES.md) or [download the release](https://github.com/cecep-91/linux-crossfeed/releases/tag/v2.7.0).
+**Version 2.8.0** introduces selectable Acoustic Voicing Architecture (Analog Voicing vs. Studio Reference Flat Mono), redesigned high-contrast response hover previews with electric cyan styling, per-application stream exclusion and routing fixes, studio horizontal L/R stereo peak meters, and automatic GUI hot-reloading on binary updates. See the [release notes](RELEASE_NOTES.md) or [download the release](https://github.com/cecep-91/linux-crossfeed/releases/tag/v2.8.0).
 
 | Adwaita · light | Breeze · dark |
 | --- | --- |
@@ -30,19 +30,19 @@ Download the package for your system from [GitHub Releases](https://github.com/c
 
 ```sh
 # Debian / Ubuntu
-sudo apt install ./crossfeed_2.7.0-1_amd64.deb
+sudo apt install ./crossfeed_2.8.0-1_amd64.deb
 
 # Fedora
-sudo dnf install ./crossfeed-2.7.0-1.x86_64.rpm
+sudo dnf install ./crossfeed-2.8.0-1.x86_64.rpm
 
 # Void Linux: index the downloaded XBPS package as a local repository
-xbps-rindex -a ./crossfeed-2.7.0_1.x86_64.xbps
+xbps-rindex -a ./crossfeed-2.8.0_1.x86_64.xbps
 sudo xbps-install -R . crossfeed
 ```
 
-Packages install the binary under `/usr/bin`, along with a desktop launcher, icon, and license. On Fedora systems using rpm-ostree, the RPM can be layered with `rpm-ostree install ./crossfeed-2.7.0-1.x86_64.rpm`.
+Packages install the binary under `/usr/bin`, along with a desktop launcher, icon, and license. On Fedora systems using rpm-ostree, the RPM can be layered with `rpm-ostree install ./crossfeed-2.8.0-1.x86_64.rpm`.
 
-For a per-user installation, download and extract `pipewire-crossfeed-2.7.0-linux-x86_64.tar.gz`, then run `./install.sh` inside the extracted directory. It installs to `~/.local/bin` and `~/.local/share`; make sure `~/.local/bin` is on your shell's `PATH`. The user desktop launcher points directly to this installation, even if an older system package is also present.
+For a per-user installation, download and extract `pipewire-crossfeed-2.8.0-linux-x86_64.tar.gz`, then run `./install.sh` inside the extracted directory. It installs to `~/.local/bin` and `~/.local/share`; make sure `~/.local/bin` is on your shell's `PATH`. The user desktop launcher points directly to this installation, even if an older system package is also present.
 
 The binary links to GTK3, Ayatana AppIndicator, and the audio-backend libraries; the tarball is not a static build. Native PipeWire routing also uses `pw-link` and `pactl`, including a reachable PulseAudio-compatible server to create the virtual sink.
 
@@ -112,7 +112,9 @@ User presets include filter settings and preamp, and are stored in `presets.cros
 | **Solid — Mono (L + R)** | Direct + crossfeed: the response to identical left and right inputs |
 | **Dashed — Side (L − R)** | Direct − crossfeed: the response to opposite-polarity left and right inputs |
 
-The graph is a **calculated steady-state filter response**, not a live spectrum analyzer. It updates with sliders, presets, effects mode, bypass, and reported sample rate. It uses the DSP's prepared coefficients and includes phase, the linear fractional delay, output trim and preamp. Dry audio displays a flat response at its applied gain; it is 0 dB only when no attenuation or preamp is applied. At lower sample rates, the graph stops below Nyquist.
+The graph is a **calculated steady-state filter response**, not a live spectrum analyzer. It updates with sliders, presets, effects mode, bypass, voicing, and reported sample rate. It uses the DSP's prepared coefficients and includes phase, the linear fractional delay, output trim and preamp. Dry audio displays a flat response at its applied gain; it is 0 dB only when no attenuation or preamp is applied. At lower sample rates, the graph stops below Nyquist.
+
+Two voicings are available on the Tune page. **Classic voicing** (the default) is the exact historical curve, preserved bit-for-bit. **Flat mono** reshapes the cross path — the direct shelf is decoupled from the blend and the cross gain is capped — so the mono (L+R) response stays within about 1.5 dB of flat from 100 Hz to 10 kHz for every preset; per-preset measured deviations are documented in `src/presets.hpp` and re-verified by the response tests. Saved presets carry the voicing flag; preset files use version 2, and older version-1 files load as Classic.
 
 The DC readouts describe only the response at zero frequency. A near-flat DC value does not imply a flat response across the audible band: the existing Meier advanced preset, for example, has a mono dip of roughly **−5.6 dB near 410 Hz at 48 kHz**. The graph makes this behavior visible; this release preserves the existing processed preset voicing.
 
@@ -169,7 +171,9 @@ crossfeed bench
 crossfeed help
 ```
 
-To run in the foreground, stop any background engine first, then use `crossfeed run --backend pipewire`. Backend choices are `auto`, `pipewire`, `pulse`, and `alsa`. Use `--target` to select an output, `--rate` for the requested sample rate, and `--buffer` for the requested block size. PipeWire reports its negotiated rate and quantum.
+To run in the foreground, stop any background engine first, then use `crossfeed run --backend pipewire`. Backend choices are `auto`, `pipewire`, `pulse`, and `alsa` (experimental — see below). Use `--target` to select an output, `--rate` for the requested sample rate, and `--buffer` for the requested block size. PipeWire reports its negotiated rate and quantum.
+
+**The ALSA backend is experimental.** Raw ALSA has no system-mix monitor: capturing from `default` is usually a microphone, not what your applications play. To process system audio, load the `snd-aloop` kernel module, have applications play to `hw:Loopback,1,0`, and run `crossfeed run --backend alsa --alsa-in hw:Loopback,1,1 --target <your-output>`. The engine refuses to start when capture and playback negotiate different rates (it will not pitch-shift), and no latency claims apply to this path.
 
 Settings are saved under `$XDG_CONFIG_HOME/pipewire-crossfeed/state.json`, or `~/.config/pipewire-crossfeed/state.json` when `XDG_CONFIG_HOME` is unset.
 
@@ -202,6 +206,7 @@ Preset names acknowledge familiar crossfeed designs; they do not establish circu
 - PipeWire prepares changed-rate coefficients on its control loop. Audio uses dry passthrough until a matching snapshot is available, then fades processing in. Clock changes can still be audible.
 - Coefficients use double intermediates, with float storage and states. Processing scopes denormal handling on x86 SSE2 and AArch64; global `-ffast-math` is not used.
 - Routing restoration is best effort. Removed devices/ports and simultaneous routing edits need care. PulseAudio's blocking simple API can delay shutdown until I/O returns.
+- The ALSA backend is experimental: raw ALSA offers no system-mix monitor. Capturing `default` is usually a microphone; use the `snd-aloop` kernel module (`--alsa-in hw:Loopback,1,1` with applications playing to `hw:Loopback,1,0`) or a PipeWire/PulseAudio backend. Mismatched capture/playback rates fail startup instead of pitch-shifting.
 
 See [the DSP implementation](src/dsp.cpp), [parameter ownership](src/dsp.hpp), and [the graph model](src/response.hpp) for details.
 

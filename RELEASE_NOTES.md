@@ -1,3 +1,28 @@
+# Crossfeed 2.8.0 — Acoustic Voicing Architecture, Live Response Preview & Robust App Routing
+
+- **Acoustic Voicing Architecture**:
+  - Added selectable **Analog Voicing** vs. **Flat Mono (Studio Reference)**.
+  - *Analog Voicing*: Bit-for-bit authentic reproduction of classic analog circuits (Jan Meier, Bauer BS2B, Chu Moy) with direct low-shelf bass warmth and vintage speaker crosstalk staging.
+  - *Flat Mono*: Modern studio mixing and mastering reference; direct path is a bit-transparent 0 dB tap, and crossfeed gain is mathematically capped by the triangle inequality so center-channel mono ($L+R$) stays strictly within $\pm 1.5\text{ dB}$ across 100 Hz – 10 kHz without scooping mid-range vocals or kick drums.
+- **Redesigned High-Contrast Live Response Hover**:
+  - Hovering preset cards now vividly draws the candidate filter response in high-contrast electric cyan (`#00d2ff`, 2.4px dashed) while auto-dimming the active curve to 35% opacity.
+  - Clear visual differentiation between active presets (solid green border with inset accent indicator) and hovered candidate presets (cyan dashed preview border).
+  - Graph candidate response dynamically inherits the active voicing setting.
+- **Robust PipeWire Per-App Exclusions & Routing**:
+  - Fixed infinite ping-pong loop and sudden volume jumps when excluding applications (e.g. Firefox) in the Applications menu; the link manager now respects per-app exclusion lists when checking physical target outputs.
+  - Stream exclusions are persisted across sessions and applied immediately upon engine startup.
+  - Added "Route All Streams (Whole System)" action to reset stream exclusions in one click.
+- **Studio Horizontal Stereo Level Meters**:
+  - Replaced cramped vertical tick marks with dual horizontal studio stereo peak meters ($L$ and $R$).
+  - Full-scale dark rounded troughs (−60 to 0 dBFS), dynamic level gradients (amber warning > −3 dBFS, red clipping > −0.5 dBFS), floating peak-hold indicators, and exact numeric decibel readouts.
+- **Automatic GUI Hot-Reloading & Clean Upgrades**:
+  - Real-time executable inode and timestamp tracking detects on-disk binary replacements (e.g. from `make install` or package upgrades) and seamlessly re-execs into the updated binary.
+  - Resolved Linux `/proc/self/exe` `(deleted)` suffix handling so self-restarts succeed reliably after binary overwrite.
+  - Fixed uninitialized aliveness pointer in update-check worker threads.
+  - Cleaned up the header bar 3-dot menu by removing duplicate preset entries.
+
+---
+
 # Crossfeed 2.7.0 — Real-Time Lock-Free DSP Triple-Buffering & PipeWire Optimization
 
 - **Real-Time Lock-Free DSP Parameters**:

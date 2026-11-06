@@ -1,9 +1,13 @@
-// Exercise the actual GTK UI in its disconnected preview mode. Including this
-// implementation keeps test-only widget access out of the public GUI API.
-#include "../src/gui.cpp"
+// Exercise the actual GTK UI in its disconnected preview mode. Including the
+// internal application header keeps test-only widget access out of the public
+// GUI API; the production TUs (src/gui.cpp + src/ui/*.cpp) are linked in.
+#include "../src/gui_app.hpp"
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <cassert>
 #include <iostream>
 #include <filesystem>
+#include <thread>
 
 static void settle() {
     for (int i = 0; i < 20; ++i) {
@@ -310,5 +314,191 @@ int main(int argc, char** argv) {
     std::filesystem::remove_all(temporary);
     gtk_widget_destroy(app.window);
     app.window = nullptr;
-    std::cout << "PASS: GTK workspace navigation, visual-only preset previews, graph dragging, effects/bypass, presets, rate bounds, compact layout and stopped view.\n";
+    // Update-worker lifecycle: the thread is owned and joined, and a stale
+    // idle callback arriving after destruction must observe the guard instead
+    // of touching freed widgets (previously a detached-thread use-after-free).
+    {
+        crossfeed::CrossfeedGuiApp check_app(true);
+        check_app.build_ui();
+        if (check_app.update_check_thread_.joinable()) check_app.update_check_thread_.join();
+        check_app.update_check_thread_ = std::thread([&check_app] {
+            g_usleep(300000); // Still running when the app is destroyed below.
+            auto* data = new crossfeed::CrossfeedGuiApp::UpdateCheckData();
+            data->app = &check_app;
+            data->alive = check_app.alive_flag_; // Outlives the stack object.
+            data->success = false;
+            g_idle_add([](gpointer p) -> gboolean {
+                auto* d = static_cast<crossfeed::CrossfeedGuiApp::UpdateCheckData*>(p);
+                const bool gone = d->alive->load(std::memory_order_acquire);
+                delete d;
+                assert(gone); // Stale callbacks must never see a live app.
+                return G_SOURCE_REMOVE;
+            }, data);
+        });
+        gtk_widget_destroy(check_app.window);
+        check_app.window = nullptr;
+    } // Destructor sets the guard first, then joins the in-flight worker.
+    settle(); // Any queued stale callback runs here and passes the assert above.
+    // Engine bridge: worker I/O never blocks the main loop, and replies
+    // marshal back — including against a painfully slow engine socket.
+    {
+        static int timeouts = 0; // Static: the GTK callback must be captureless.
+        const guint tick = g_timeout_add(50, [](gpointer) -> gboolean { ++timeouts; return TRUE; }, nullptr);
+        crossfeed::CrossfeedGuiApp bridge_app(true);
+        bridge_app.build_ui();
+        std::atomic<bool> delivered{false};
+        bridge_app.bridge_post([] { g_usleep(1200000); return std::string("late"); },
+                               [&](const std::string& result) {
+                                   assert(result == "late");
+                                   delivered = true;
+                               });
+        const int ticks_before = timeouts;
+        gint64 deadline = g_get_monotonic_time() + 3000000;
+        while (!delivered.load() && g_get_monotonic_time() < deadline) gtk_main_iteration();
+        assert(delivered.load());
+        assert(timeouts - ticks_before >= 10); // Main loop stayed responsive.
+
+        // End-to-end against a one-second-slow fake engine on a private socket.
+        char temporary[] = "/tmp/crossfeed-gui-bridge-XXXXXX";
+        assert(mkdtemp(temporary));
+        const char* previous_runtime = std::getenv("XDG_RUNTIME_DIR");
+        const std::string previous_value = previous_runtime ? previous_runtime : "";
+        const bool had_runtime = previous_runtime != nullptr;
+        setenv("XDG_RUNTIME_DIR", temporary, 1);
+        const std::string socket_path = std::string(temporary) + "/crossfeed.sock";
+        const int server_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un address {};
+        address.sun_family = AF_UNIX;
+        strncpy(address.sun_path, socket_path.c_str(), sizeof(address.sun_path) - 1);
+        assert(server_fd >= 0);
+        assert(bind(server_fd, reinterpret_cast<struct sockaddr*>(&address), sizeof(address)) == 0);
+        assert(listen(server_fd, 1) == 0);
+        std::thread slow_engine([&] {
+            const int client = accept(server_fd, nullptr, nullptr);
+            if (client < 0) return;
+            char buf[256];
+            (void)read(client, buf, sizeof(buf) - 1);
+            g_usleep(250000); // Slow, but inside the client's receive timeout.
+            const char reply[] = "{\"status\":\"running\"}\n";
+            (void)write(client, reply, sizeof(reply) - 1);
+            close(client);
+        });
+        std::atomic<bool> answered{false};
+        bridge_app.bridge_post([] {
+            std::string resp;
+            crossfeed::IpcClient::send_command(crossfeed::Config::get_socket_path(), "STATUS", resp);
+            return resp;
+        }, [&](const std::string& resp) {
+            assert(resp.find("\"running\"") != std::string::npos);
+            answered = true;
+        });
+        const int ticks_before_slow = timeouts;
+        deadline = g_get_monotonic_time() + 3000000;
+        while (!answered.load() && g_get_monotonic_time() < deadline) gtk_main_iteration();
+        assert(answered.load());
+        assert(timeouts - ticks_before_slow >= 4); // ~200 ms of pumping while blocked.
+        slow_engine.join();
+        close(server_fd);
+        unlink(socket_path.c_str());
+        if (had_runtime) setenv("XDG_RUNTIME_DIR", previous_value.c_str(), 1);
+        else unsetenv("XDG_RUNTIME_DIR");
+        std::filesystem::remove_all(temporary);
+        g_source_remove(tick);
+        gtk_widget_destroy(bridge_app.window);
+        bridge_app.window = nullptr;
+    }
+    // Dry-fallback pill text, About shortcut list, and pill visibility are
+    // generated from live data instead of drifting hardcopies.
+    {
+        assert(crossfeed::CrossfeedGuiApp::fallback_pill_text(176400).find("176.4 kHz") != std::string::npos);
+        assert(crossfeed::CrossfeedGuiApp::fallback_pill_text(8000).find("8.0 kHz") != std::string::npos);
+        const std::string shortcuts = crossfeed::CrossfeedGuiApp::about_shortcuts_text();
+        const size_t preset_count = sizeof(crossfeed::g_presets) / sizeof(crossfeed::g_presets[0]);
+        assert(shortcuts.find("Ctrl+1 .. Ctrl+" + std::to_string(preset_count)) != std::string::npos);
+        crossfeed::CrossfeedGuiApp pill_app(true);
+        pill_app.build_ui();
+        assert(pill_app.fallback_pill && !gtk_widget_get_visible(pill_app.fallback_pill));
+        pill_app.state.passthrough = true;
+        pill_app.update_ui();
+        assert(gtk_widget_get_visible(pill_app.fallback_pill));
+        const char* pill_text = gtk_label_get_text(GTK_LABEL(pill_app.fallback_pill));
+        assert(pill_text && std::string(pill_text).find("Passthrough") != std::string::npos);
+        assert(std::string(gtk_label_get_text(GTK_LABEL(pill_app.status_dot_label))) == "Passthrough");
+        pill_app.state.passthrough = false;
+        pill_app.update_ui();
+        assert(!gtk_widget_get_visible(pill_app.fallback_pill));
+        gtk_widget_destroy(pill_app.window);
+        pill_app.window = nullptr;
+    }
+    // Reported path latency formats into the status line when present.
+    {
+        crossfeed::CrossfeedGuiApp latency_app(true);
+        latency_app.build_ui();
+        latency_app.state.reported_latency_ms = 7.4f;
+        latency_app.update_ui();
+        const char* text = gtk_label_get_text(GTK_LABEL(latency_app.latency_val_label));
+        const std::string label(text ? text : "");
+        assert(label.find("Path latency ~7.4 ms (reported)") != std::string::npos);
+        assert(label.find("frames") != std::string::npos && label.find("kHz") != std::string::npos);
+        latency_app.state.reported_latency_ms = 0.0f;  // Fallback: frames line.
+        latency_app.update_ui();
+        const char* fallback = gtk_label_get_text(GTK_LABEL(latency_app.latency_val_label));
+        const std::string fallback_label(fallback ? fallback : "");
+        assert(fallback_label.find("Path latency") == std::string::npos);
+        assert(fallback_label.find("frames") != std::string::npos);
+        assert(fallback_label.find("(reported)") == std::string::npos);
+        gtk_widget_destroy(latency_app.window);
+        latency_app.window = nullptr;
+    }
+    // Meter widgets: per-channel ballistics, fake-engine propagation, and the
+    // hold/decay rule as a pure, GTK-free state transition.
+    {
+        using Meter = crossfeed::StereoMeter;
+        Meter::Channel ch;
+        Meter::update_channel(ch, 0.5f, 1000);   // -6.02 dB latched as the hold.
+        assert(std::abs(ch.peak_db - -6.0206f) < 0.01f);
+        assert(ch.hold_db == ch.peak_db);
+        Meter::update_channel(ch, 0.001f, 2000); // One second later: 24 dB decay.
+        assert(std::abs(ch.hold_db - -30.0206f) < 0.05f);
+        Meter::update_channel(ch, 0.0f, 100000); // Long silence: floor.
+        assert(ch.hold_db == Meter::FLOOR_DB);
+        Meter::update_channel(ch, 2.0f, 100001); // Over-range clamps to 0 dBFS.
+        assert(ch.peak_db == 0.0f && ch.hold_db == 0.0f);
+
+        crossfeed::CrossfeedGuiApp meter_app(true);
+        meter_app.build_ui();
+        assert(meter_app.input_meter.widget && meter_app.output_meter.widget);
+        meter_app.apply_meters("{\"in_l\":0.5,\"in_r\":0.25,\"out_l\":0.4,\"out_r\":0.1,"
+                               "\"hold_in_l\":0.5,\"hold_in_r\":0.25,\"hold_out_l\":0.4,"
+                               "\"hold_out_r\":0.1,\"clip_in\":false,\"clip_out\":true,"
+                               "\"input_invalid\":false,\"gr_db\":2.5}");
+        assert(meter_app.state.listening.output_clip);
+        assert(std::abs(meter_app.state.limiting_db - 2.5) < 1e-3);
+        assert(std::abs(meter_app.input_meter.left.peak_db - -6.0206f) < 0.01f);
+        assert(std::abs(meter_app.input_meter.right.peak_db - -12.0412f) < 0.01f);
+        settle();
+        // Loudness-match math: pure delta helper.
+        assert(std::abs(crossfeed::CrossfeedGuiApp::match_db_delta(0.5f, 0.5f)) < 1e-6);
+        assert(std::abs(crossfeed::CrossfeedGuiApp::match_db_delta(0.5f, 1.0f) - 6.0206f) < 0.01f);
+        assert(crossfeed::CrossfeedGuiApp::match_db_delta(0.0f, 1.0f) == 0.0f);  // No signal.
+        assert(crossfeed::CrossfeedGuiApp::match_db_delta(0.5f, 0.0f) == 0.0f);
+        // State machine end-to-end with fed meter values.
+        assert(meter_app.match_button && meter_app.match_status);
+        meter_app.match_begin(0);
+        assert(meter_app.match_phase == 1);
+        for (int i = 0; i < 10; ++i) meter_app.match_feed(0.5f);
+        assert(meter_app.match_phase == 2);  // Phase 1 collected; slot recall issued.
+        for (int i = 0; i < 9; ++i) meter_app.match_feed(0.25f);
+        assert(meter_app.match_phase == 2);  // Not yet 10 polls.
+        const float preamp_before = meter_app.state.preamp_db;
+        meter_app.match_feed(0.25f);         // Completes: slot is 6 dB quieter.
+        assert(meter_app.match_phase == 0);
+        assert(std::abs(meter_app.state.preamp_db - (preamp_before - 6.0206f)) < 0.01f);
+        assert(gtk_widget_get_sensitive(meter_app.match_button));
+        const char* match_text = gtk_label_get_text(GTK_LABEL(meter_app.match_status));
+        assert(match_text && std::string(match_text).find("Matched") != std::string::npos);
+        gtk_widget_destroy(meter_app.window);
+        meter_app.window = nullptr;
+    }
+    std::cout << "PASS: GTK workspace navigation, visual-only preset previews, graph dragging, effects/bypass, presets, rate bounds, compact layout, stopped view, and joined update workers.\n";
 }

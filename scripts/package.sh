@@ -2,7 +2,10 @@
 # scripts/package.sh — Builds .xbps, .deb, and .rpm packages for crossfeed
 set -euo pipefail
 
-VERSION="${VERSION:-2.7.0}"
+# The Makefile is the single version source; the literal is only a fallback
+# when packaging outside a checkout.
+VERSION="${VERSION:-$(sed -nE 's/^VERSION[[:space:]]*[:?]+=[[:space:]]*([0-9.]+).*/\1/p' Makefile 2>/dev/null | head -n 1)}"
+VERSION="${VERSION:-2.8.0}"
 PKG_RELEASE="1"
 PKG_NAME="crossfeed"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

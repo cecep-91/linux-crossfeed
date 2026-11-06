@@ -1,4 +1,6 @@
 #include "pipewire_backend.hpp"
+#include "app_routing.hpp"
+#include "protocol.hpp"
 #include <spa/param/audio/format-utils.h>
 #include <iostream>
 #include <sstream>
@@ -27,8 +29,12 @@ bool is_valid_port_name(const std::string& name) {
 }
 
 static inline void run_sys_cmd(const std::string& cmd) {
-    int res = system(cmd.c_str());
-    (void)res;
+    const int res = system(cmd.c_str());
+    if (res != 0) {
+        const size_t space = cmd.find(' ');
+        std::cerr << "[crossfeed] routing command failed (status " << res << "): "
+                  << cmd.substr(0, space == std::string::npos ? cmd.size() : space) << "\n";
+    }
 }
 
 static int score_physical_sink(const std::string& name) {
@@ -97,64 +103,122 @@ static bool is_crossfeed_sink(const std::string& name) {
 
 struct OutputRoute { std::string sink, left, right; };
 
-// Enumerate one coherent port listing. A reappearing node may initially expose
-// just one channel, and its channel names can change with its device profile.
-static bool get_output_routes(std::vector<OutputRoute>& routes) {
-    FILE* fp = popen("pw-link -i 2>/dev/null", "r");
-    if (!fp) return false;
-    std::set<std::string> ports;
-    char buf[1024];
-    while (fgets(buf, sizeof(buf), fp)) {
-        std::string port(buf);
-        while (!port.empty() && std::isspace(static_cast<unsigned char>(port.back()))) port.pop_back();
-        if (is_valid_port_name(port)) ports.insert(port);
+// One pw-dump pass distilled into the same model the routing logic consumes:
+// output routes, the port graph, and the metadata default sink. Everything
+// below is pure parsing and fully exercised by the fake-pw-dump tests.
+struct DumpView {
+    bool ok = false;
+    std::vector<OutputRoute> routes;
+    std::map<std::string, std::pair<std::vector<std::string>, std::vector<std::string>>> graph;
+    std::string default_sink;
+    // Stream (application) nodes: (node name, application name). Feeds the
+    // per-app routing policy; never the audio path.
+    std::vector<std::pair<std::string, std::string>> streams;
+};
+
+static bool parse_pw_dump(const std::string& json, DumpView& out) {
+    protocol::Json dump;
+    if (!protocol::parse(json, dump) || dump.type != protocol::Json::Type::Array) return false;
+
+    struct PortRef { std::string node; std::string port; };
+    std::map<long long, std::string> node_names;                 // global id -> node name
+    std::map<long long, PortRef> ports;                          // global id -> node/port
+    std::map<long long, std::vector<long long>> node_ports;      // node id -> port ids
+    std::map<std::string, std::set<std::string>> sink_playback;  // sink node -> port names
+    struct LinkRef { long long out_port = 0, in_port = 0; bool valid = false; };
+    std::vector<LinkRef> links;
+
+    for (const auto& object : dump.array) {
+        if (object.type != protocol::Json::Type::Object) continue;
+        const long long id = static_cast<long long>(object.numeric("id", -1));
+        const std::string type = object.text("type");
+        const protocol::Json* info = object.find("info");
+        const protocol::Json* props = info ? info->find("props") : nullptr;
+        if (type.find("Interface:Node") != std::string::npos && props) {
+            node_names[id] = props->text("node.name");
+            const std::string media = props->text("media.class");
+            if (media.rfind("Stream", 0) == 0)
+                out.streams.emplace_back(props->text("node.name"), props->text("application.name"));
+        } else if (type.find("Interface:Port") != std::string::npos && props) {
+            PortRef ref{node_names.count(static_cast<long long>(props->numeric("node.id", -1)))
+                            ? node_names[static_cast<long long>(props->numeric("node.id", -1))]
+                            : std::string(),
+                        props->text("port.name")};
+            if (ref.node.empty() || ref.port.empty()) continue;
+            ports[id] = ref;
+            node_ports[static_cast<long long>(props->numeric("node.id", -1))].push_back(id);
+            // Real device sinks publish their playback ports with direction
+            // "in" (the device consumes them); stream-side playback ports are
+            // "out". The port name defines the role, so record it either way.
+            if (ref.port.rfind("playback_", 0) == 0)
+                sink_playback[ref.node].insert(ref.port);
+        } else if (type.find("Interface:Link") != std::string::npos && info) {
+            LinkRef link;
+            link.out_port = static_cast<long long>(info->numeric("output-port-id", -1));
+            link.in_port = static_cast<long long>(info->numeric("input-port-id", -1));
+            link.valid = ports.count(link.out_port) && ports.count(link.in_port);
+            links.push_back(link);
+        } else if (type.find("Interface:Metadata") != std::string::npos) {
+            // PipeWire 1.6 exposes the entries at the top level of the
+            // global; older servers nested them under "info".
+            const protocol::Json* entries = info ? info->find("metadata") : nullptr;
+            if (!entries) entries = object.find("metadata");
+            if (entries && entries->type == protocol::Json::Type::Array) {
+                for (const auto& entry : entries->array) {
+                    if (entry.text("key") != "default.audio.sink") continue;
+                    if (const protocol::Json* value = entry.find("value"))
+                        out.default_sink = value->type == protocol::Json::Type::String
+                            ? value->string : value->text("name");
+                }
+            }
+        }
     }
-    if (pclose(fp) != 0) return false;
+
+    // Routes: non-crossfeed sink nodes exposing a known stereo playback pair.
     const std::pair<const char*, const char*> channels[] = {
         {"playback_FL", "playback_FR"}, {"playback_0", "playback_1"}, {"playback_AUX0", "playback_AUX1"}
     };
-    std::set<std::string> sinks;
-    for (const auto& port : ports) {
-        const auto colon = port.rfind(':');
-        if (colon != std::string::npos && !is_crossfeed_sink(port.substr(0, colon)))
-            sinks.insert(port.substr(0, colon));
-    }
-    for (const auto& sink : sinks) {
+    for (const auto& sink : sink_playback) {
+        if (is_crossfeed_sink(sink.first)) continue;
         for (const auto& pair : channels) {
-            const std::string left = sink + ":" + pair.first, right = sink + ":" + pair.second;
-            if (ports.count(left) && ports.count(right)) {
-                routes.push_back({sink, left, right});
+            if (sink.second.count(pair.first) && sink.second.count(pair.second)) {
+                out.routes.push_back({sink.first, sink.first + ":" + pair.first, sink.first + ":" + pair.second});
                 break;
             }
         }
     }
+
+    // Graph: link output port -> input port, named "node:port" as pw-link does.
+    for (const auto& link : links) {
+        if (!link.valid) continue;
+        const std::string source = ports[link.out_port].node + ":" + ports[link.out_port].port;
+        const std::string target = ports[link.in_port].node + ":" + ports[link.in_port].port;
+        if (!is_valid_port_name(source) || !is_valid_port_name(target)) continue;
+        out.graph[source].second.push_back(target);
+        out.graph[target].first.push_back(source);
+    }
     return true;
 }
 
-static std::vector<std::string> get_available_physical_sinks() {
-    std::vector<OutputRoute> routes;
-    get_output_routes(routes);
-    std::vector<std::string> sinks;
-    for (const auto& route : routes) sinks.push_back(route.sink);
-    return sinks;
+// One pw-dump invocation per pass replaces the pw-link/pactl discovery chain.
+static bool query_pw_dump(DumpView& out, bool* discovery_failed = nullptr) {
+    FILE* fp = popen("pw-dump 2>/dev/null", "r");
+    if (!fp) return false;
+    std::string json;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) json.append(buf, n);
+    const int status = pclose(fp);
+    if (discovery_failed) *discovery_failed = (status != 0);
+    return parse_pw_dump(json, out);
 }
 
-static std::string system_default_sink() {
-    FILE* fp = popen("LC_ALL=C pactl info 2>/dev/null", "r");
-    if (!fp) return {};
-    std::string sink;
-    char buf[1024];
-    const std::string prefix = "Default Sink:";
-    while (fgets(buf, sizeof(buf), fp)) {
-        std::string line(buf);
-        if (line.compare(0, prefix.size(), prefix) != 0) continue;
-        sink = line.substr(prefix.size());
-        while (!sink.empty() && std::isspace(static_cast<unsigned char>(sink.back()))) sink.pop_back();
-        const auto begin = sink.find_first_not_of(" \t");
-        sink = begin == std::string::npos ? "" : sink.substr(begin);
-    }
-    if (pclose(fp) != 0 || !is_valid_port_name(sink)) return {};
-    return sink;
+static std::vector<std::string> get_available_physical_sinks() {
+    DumpView view;
+    if (!query_pw_dump(view)) return {};
+    std::vector<std::string> sinks;
+    for (const auto& route : view.routes) sinks.push_back(route.sink);
+    return sinks;
 }
 
 static std::string find_best_physical_sink() {
@@ -229,6 +293,7 @@ std::string PipeWireBackend::get_output_state() const {
     switch (output_state_.load()) {
         case OutputState::Ready: return "ready";
         case OutputState::Waiting: return "waiting";
+        case OutputState::UserDefault: return "user_default";
         default: return "reconnecting";
     }
 }
@@ -269,16 +334,51 @@ bool PipeWireBackend::load_null_sink() {
     return true;
 }
 
+long long PipeWireBackend::crossfeed_sink_index() {
+    FILE* fp = popen("pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'", "r");
+    if (!fp) return -1;
+    char buf[64] = {0};
+    const bool read_ok = fgets(buf, sizeof(buf), fp) != nullptr;
+    pclose(fp);
+    if (!read_ok) return -1;
+    try {
+        return std::stoll(buf);
+    } catch (...) {
+        return -1;
+    }
+}
+
+std::set<std::string> PipeWireBackend::excluded_snapshot() {
+    std::lock_guard<std::mutex> lock(request_mutex_);
+    return excluded_apps_;
+}
+
 void PipeWireBackend::activate_routing() {
-    // 3. Move active physical sink inputs to crossfeed so ongoing audio immediately routes through filter,
-    // preserving intermediate filter chains like EasyEffects.
-    std::string init_move_cmd =
-        "cf_idx=$(pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'); "
-        "ee_idx=$(pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'); "
-        "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
-        "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" != \"$cf_idx\" ] && [ \"$s_idx\" != \"$ee_idx\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; "
-        "done";
-    run_sys_cmd(init_move_cmd);
+    // 3. Move active sink inputs to crossfeed so ongoing audio immediately
+    // routes through the filter, preserving intermediate chains (EasyEffects)
+    // and honoring per-app exclusions: excluded apps stay on, or return to,
+    // the active physical target.
+    std::vector<SinkInput> inputs;
+    if (query_sink_inputs(inputs)) {
+        const auto excluded = excluded_snapshot();
+        const long long cf = crossfeed_sink_index();
+        long long ee = -1;
+        if (FILE* fp = popen("pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'", "r")) {
+            char buf[64] = {0};
+            if (fgets(buf, sizeof(buf), fp)) try { ee = std::stoll(buf); } catch (...) {}
+            pclose(fp);
+        }
+        apply_app_routing(inputs, excluded, cf, ee, "crossfeed",
+                          active_target_sink_, !active_target_sink_.empty());
+    } else {
+        std::string init_move_cmd =
+            "cf_idx=$(pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'); "
+            "ee_idx=$(pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'); "
+            "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
+            "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" != \"$cf_idx\" ] && [ \"$s_idx\" != \"$ee_idx\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; "
+            "done";
+        run_sys_cmd(init_move_cmd);
+    }
 
     // 4. Set crossfeed as default sink
     run_sys_cmd("pactl set-default-sink crossfeed 2>/dev/null");
@@ -329,6 +429,35 @@ std::vector<SinkDevice> PipeWireBackend::list_sinks() {
     return sinks;
 }
 
+void PipeWireBackend::set_excluded_apps(const std::vector<std::string>& apps) {
+    {
+        std::lock_guard<std::mutex> lock(request_mutex_);
+        excluded_apps_.clear();
+        for (const auto& app : apps) {
+            if (!app.empty() && excluded_apps_.size() < 32) excluded_apps_.insert(app);
+        }
+    }
+    // Apply immediately: INCLUDE pulls the app back into crossfeed without
+    // waiting for a routing pass; EXCLUDE releases it right away.
+    if (routing_active_ && !active_target_sink_.empty()) {
+        std::vector<SinkInput> inputs;
+        if (query_sink_inputs(inputs)) {
+            apply_app_routing(inputs, excluded_snapshot(), crossfeed_sink_index(), -1,
+                              "crossfeed", active_target_sink_, true);
+        }
+    }
+}
+
+std::vector<std::pair<std::string, bool>> PipeWireBackend::app_statuses() {
+    std::vector<std::pair<std::string, bool>> result;
+    std::vector<SinkInput> inputs;
+    if (!query_sink_inputs(inputs)) return result;
+    const auto excluded = excluded_snapshot();
+    for (const auto& status : list_app_statuses(inputs, excluded, crossfeed_sink_index()))
+        result.emplace_back(status.name, status.excluded);
+    return result;
+}
+
 bool PipeWireBackend::set_target(const std::string& target) {
     const std::string requested = target.empty() ? "auto" : target;
     if (requested != "auto" && (!is_valid_port_name(requested) || is_crossfeed_sink(requested))) return false;
@@ -337,13 +466,12 @@ bool PipeWireBackend::set_target(const std::string& target) {
     return true;
 }
 
-bool PipeWireBackend::reconcile_target(const LinkGraph& graph) {
-    std::vector<OutputRoute> routes;
-    if (!get_output_routes(routes)) {
-        output_state_.store(OutputState::Reconnecting);
-        return false; // A failed query is not proof that a device was unplugged.
-    }
-    observed_default_sink_ = system_default_sink();
+bool PipeWireBackend::reconcile_target(const DumpView& view) {
+    const auto& routes = view.routes;
+    observed_default_sink_ = view.default_sink;
+    LinkGraph graph;
+    for (const auto& entry : view.graph)
+        graph[entry.first] = {entry.second.first, entry.second.second};
     // The server also changes its default automatically during unplug/replug.
     // After initial selection, keep Auto's remembered preference rather than
     // interpreting a transient fallback default as an explicit user request.
@@ -360,6 +488,7 @@ bool PipeWireBackend::reconcile_target(const LinkGraph& graph) {
         applied_request_ = requested;
         auto_preferred_sink_.clear();
         auto_preferred_missing_ = false;
+        user_opt_out_ = false; // An explicit target selection is a fresh instruction.
     }
     const OutputRoute* desired = nullptr;
     if (requested != "auto") {
@@ -554,6 +683,14 @@ void PipeWireBackend::process_audio(struct spa_io_position *position) {
         const auto& rate = position->clock.rate;
         const uint32_t hz = rate.num > 0 ? rate.denom / rate.num : 0;
         sample_rate_.store(hz, std::memory_order_relaxed);
+        // Reported graph delay for this node, converted to microseconds;
+        // 0 means "unknown". Relaxed: telemetry only, never audio decisions.
+        if (hz > 0 && position->clock.delay >= 0)
+            reported_latency_us_.store(
+                static_cast<uint32_t>(static_cast<uint64_t>(position->clock.delay) * 1000000u / hz),
+                std::memory_order_relaxed);
+        else
+            reported_latency_us_.store(0, std::memory_order_relaxed);
         // A nonzero invalid rate keeps DSP in dry fallback until negotiation
         // supplies a supported rate. No getters, mutexes, or coefficient math.
         dsp_->request_sample_rate(hz == 0 ? 1 : hz);
@@ -594,48 +731,17 @@ void PipeWireBackend::link_manager_loop() {
 
 bool PipeWireBackend::service_routing() {
     if (stop_requested_.load()) return false;
-    // Parse PipeWire link graph to ensure bridge links remain intact
-    LinkGraph graph;
-    FILE* fp = popen("pw-link -l 2>/dev/null", "r");
-    if (fp) {
-        char line[512];
-        std::string current_port;
-
-        while (fgets(line, sizeof(line), fp)) {
-            std::string l(line);
-            while (!l.empty() && (l.back() == '\r' || l.back() == '\n')) l.pop_back();
-            if (l.empty()) continue;
-
-            if (l.find("|<-") != std::string::npos) {
-                size_t pos = l.find("|<-");
-                std::string target = l.substr(pos + 3);
-                while (!target.empty() && target.front() == ' ') target.erase(target.begin());
-                while (!target.empty() && target.back() == ' ') target.pop_back();
-                if (!current_port.empty() && !target.empty() && is_valid_port_name(target)) {
-                    graph[current_port].inputs.push_back(target);
-                }
-            } else if (l.find("|->") != std::string::npos) {
-                size_t pos = l.find("|->");
-                std::string target = l.substr(pos + 3);
-                while (!target.empty() && target.front() == ' ') target.erase(target.begin());
-                while (!target.empty() && target.back() == ' ') target.pop_back();
-                if (!current_port.empty() && !target.empty() && is_valid_port_name(target)) {
-                    graph[current_port].outputs.push_back(target);
-                }
-            } else if (l[0] != ' ' && l[0] != '\t' && l[0] != '|') {
-                current_port = l;
-                while (!current_port.empty() && current_port.back() == ' ') current_port.pop_back();
-            }
-        }
-        if (pclose(fp) != 0) {
-            output_state_.store(OutputState::Reconnecting);
-            return false;
-        }
-    } else {
+    // One pw-dump pass supplies routes, the link graph, and the default sink.
+    DumpView view;
+    bool discovery_failed = false;
+    if (!query_pw_dump(view, &discovery_failed) || discovery_failed) {
         output_state_.store(OutputState::Reconnecting);
-        return false;
+        return false; // A failed query is not proof that a device was unplugged.
     }
-    const bool output_ready = reconcile_target(graph);
+    LinkGraph graph;
+    for (const auto& entry : view.graph)
+        graph[entry.first] = {entry.second.first, entry.second.second};
+    const bool output_ready = reconcile_target(view);
 
     // 1. Maintain input bridge: crossfeed:monitor -> crossfeed-dsp:in
     // Ensure ONLY crossfeed:monitor is connected to crossfeed-dsp:in.
@@ -675,11 +781,26 @@ bool PipeWireBackend::service_routing() {
 
     // 3. Auto-reroute any stream playing directly to target physical sink into crossfeed virtual sink
     bool rogue_target_found = false;
+    const auto excluded = excluded_snapshot();
+    const auto is_port_excluded = [&](const std::string& port) {
+        if (excluded.empty()) return false;
+        const auto colon = port.find(':');
+        const std::string node = colon == std::string::npos ? port : port.substr(0, colon);
+        for (const auto& ex : excluded) {
+            if (strcasecmp(ex.c_str(), node.c_str()) == 0 ||
+                node.find(ex) != std::string::npos || ex.find(node) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     if (output_ready && !target_playback_fl_.empty()) {
         auto tgt_fl_it = graph.find(target_playback_fl_);
         if (tgt_fl_it != graph.end()) {
             for (const auto& src : tgt_fl_it->second.inputs) {
                 if (src.find("crossfeed") == std::string::npos && is_valid_port_name(src)) {
+                    if (is_port_excluded(src)) continue; // Respect per-app exclusions!
                     const std::string redirected = "crossfeed:playback_FL";
                     if (safe_pw_link(src, redirected)) {
                         if (safe_pw_link(src, target_playback_fl_, true)) {
@@ -699,6 +820,7 @@ bool PipeWireBackend::service_routing() {
         if (tgt_fr_it != graph.end()) {
             for (const auto& src : tgt_fr_it->second.inputs) {
                 if (src.find("crossfeed") == std::string::npos && is_valid_port_name(src)) {
+                    if (is_port_excluded(src)) continue; // Respect per-app exclusions!
                     const std::string redirected = "crossfeed:playback_FR";
                     if (safe_pw_link(src, redirected)) {
                         if (safe_pw_link(src, target_playback_fr_, true)) {
@@ -714,24 +836,72 @@ bool PipeWireBackend::service_routing() {
     }
 
     // If rogue streams bypassed Crossfeed to play directly to physical sink,
-    // also instruct PulseAudio / WirePlumber to migrate sink-inputs bound to physical sinks to crossfeed
-    // so WirePlumber updates its stream restore preference.
+    // also migrate sink-inputs bound to physical sinks into crossfeed so
+    // WirePlumber updates its stream restore preference — excluding apps the
+    // user has asked to keep out, and returning any excluded app that ended
+    // up inside back to the active target.
     if (rogue_target_found) {
-        std::string move_cmd =
-            "cf_idx=$(pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'); "
-            "ee_idx=$(pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'); "
-            "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
-            "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" != \"$cf_idx\" ] && [ \"$s_idx\" != \"$ee_idx\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; "
-            "done";
-        run_sys_cmd(move_cmd);
+        std::vector<SinkInput> inputs;
+        if (query_sink_inputs(inputs)) {
+            const auto excluded = excluded_snapshot();
+            const long long cf = crossfeed_sink_index();
+            long long ee = -1;
+            if (FILE* fp2 = popen("pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'", "r")) {
+                char b2[64] = {0};
+                if (fgets(b2, sizeof(b2), fp2)) try { ee = std::stoll(b2); } catch (...) {}
+                pclose(fp2);
+            }
+            apply_app_routing(inputs, excluded, cf, ee, "crossfeed",
+                              active_target_sink_, !active_target_sink_.empty());
+        } else {
+            std::string move_cmd =
+                "cf_idx=$(pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'); "
+                "ee_idx=$(pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'); "
+                "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
+                "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" != \"$cf_idx\" ] && [ \"$s_idx\" != \"$ee_idx\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; "
+                "done";
+            run_sys_cmd(move_cmd);
+        }
+    }
+
+    // Excluded apps must never sit inside crossfeed, even on steady passes
+    // (e.g. excluded after activation, or moved by the desktop environment).
+    if (output_ready && routing_active_) {
+        const auto excluded = excluded_snapshot();
+        if (!excluded.empty() && !active_target_sink_.empty()) {
+            std::vector<SinkInput> inputs;
+            if (query_sink_inputs(inputs)) {
+                const long long cf = crossfeed_sink_index();
+                bool on_cf = false;
+                for (const auto& input : inputs)
+                    if (input.sink == cf && input_excluded(input, excluded)) { on_cf = true; break; }
+                if (on_cf)
+                    apply_app_routing(inputs, excluded, cf, -1, "crossfeed",
+                                      active_target_sink_, true);
+            }
+        }
     }
 
     const bool bridge_ready = in_fl_linked && in_fr_linked && output_ready;
     if (bridge_ready) {
-        if (!routing_active_) activate_routing();
-        else if (!observed_default_sink_.empty() && observed_default_sink_ != "crossfeed")
-            run_sys_cmd("pactl set-default-sink crossfeed 2>/dev/null");
-        output_state_.store(OutputState::Ready);
+        if (!routing_active_) {
+            activate_routing(); // Claims the default sink exactly once.
+            user_opt_out_ = false;
+        } else if (!user_opt_out_ && prev_healthy_default_ == "crossfeed" &&
+                   !observed_default_sink_.empty() && observed_default_sink_ != "crossfeed" &&
+                   !prev_healthy_target_.empty() && prev_healthy_target_ == active_target_sink_) {
+            // Same healthy target but the system default moved away from us:
+            // a deliberate user choice. Never claw it back; keep serving the
+            // streams already routed through crossfeed. (A server fallback
+            // during device churn also changes the target, which this rules
+            // out by requiring an unchanged active target.)
+            user_opt_out_ = true;
+        } else if (observed_default_sink_ == "crossfeed") {
+            user_opt_out_ = false;
+        }
+        prev_healthy_default_ = observed_default_sink_;
+        prev_healthy_target_ = active_target_sink_;
+        output_state_.store(user_opt_out_ ? OutputState::UserDefault : OutputState::Ready);
     } else if (output_ready) {
         output_state_.store(OutputState::Reconnecting);
     }

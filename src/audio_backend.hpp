@@ -33,6 +33,16 @@ public:
 
     virtual std::vector<SinkDevice> list_sinks() { return {}; }
     virtual bool set_target(const std::string& target) { (void)target; return false; }
+    // Optional capture-device selection; only meaningful for backends that
+    // open their own capture side (ALSA). Must be called before init().
+    virtual void configure_capture(const std::string& device) { (void)device; }
+    // Per-application routing policy; meaningful only where the backend owns
+    // stream routing (PipeWire). Returns (app, excluded) pairs.
+    virtual void set_excluded_apps(const std::vector<std::string>& apps) { (void)apps; }
+    virtual std::vector<std::pair<std::string, bool>> app_statuses() { return {}; }
+    // Reported stream/graph latency in microseconds, or 0 when unknown.
+    // Control-side polling only; never the audio path.
+    virtual uint32_t get_reported_latency_us() const { return 0; }
 };
 
 std::unique_ptr<AudioBackend> create_backend(const std::string& name);
