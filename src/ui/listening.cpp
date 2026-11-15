@@ -125,10 +125,13 @@ void CrossfeedGuiApp::apply_meters(const std::string& resp) {
     protocol::Json doc;
     if (!protocol::parse(resp, doc) || doc.type != protocol::Json::Type::Object) return;
     const gint64 now_ms = g_get_monotonic_time() / 1000;
-    input_meter.update(static_cast<float>(doc.numeric("in_l", 0)),
-                       static_cast<float>(doc.numeric("in_r", 0)), now_ms);
-    output_meter.update(static_cast<float>(doc.numeric("out_l", 0)),
-                        static_cast<float>(doc.numeric("out_r", 0)), now_ms);
+    // Engine-decayed envelopes catch transients the 40 ms poll would otherwise
+    // miss between blocks; per-block peaks remain the fallback for engines
+    // that do not publish envelope fields.
+    input_meter.update(static_cast<float>(doc.numeric("env_in_l", doc.numeric("in_l", 0))),
+                       static_cast<float>(doc.numeric("env_in_r", doc.numeric("in_r", 0))), now_ms);
+    output_meter.update(static_cast<float>(doc.numeric("env_out_l", doc.numeric("out_l", 0))),
+                        static_cast<float>(doc.numeric("env_out_r", doc.numeric("out_r", 0))), now_ms);
     state.listening.input_clip = doc.flag("clip_in", state.listening.input_clip);
     state.listening.output_clip = doc.flag("clip_out", state.listening.output_clip);
     state.listening.input_invalid = doc.flag("input_invalid", state.listening.input_invalid);

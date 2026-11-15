@@ -336,6 +336,52 @@ with session() as (graph, command):
     fresh = graph.read()["calls"][marker:]
     assert all(call == ["pw-dump"] for call in fresh), fresh  # No redundant mutations.
 
+# A hostile node.name must never become a route or reach any command line:
+# the parser only accepts the routing charset, so a fake default pointing at
+# it falls back to the best valid sink instead of waiting on shell bait.
+with session() as (graph, command):
+    HOSTILE = 'x"; touch pwned'
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO, HOSTILE: STEREO}, default=HOSTILE)
+    ready(command, DAC)
+    assert graph.linked(DAC)
+    calls = graph.read()["calls"]
+    assert not any(HOSTILE in " ".join(call) for call in calls), calls
+    assert not any(HOSTILE in " ".join(link) for link in graph.read()["links"])
+
+# An explicit headphone output outranks a USB interface for crossfeed, and a
+# bare "dp" token no longer penalizes names that merely contain the letters.
+with session() as (graph, command):
+    HEADPHONE = "analog.headphone"
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO}, default=SPEAKER)
+    ready(command, SPEAKER)
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO, HEADPHONE: STEREO})
+    ready(command, HEADPHONE)
+    assert graph.linked(HEADPHONE) and not graph.linked(DAC)
+    # A USB DAC keeps outranking analog speakers and Bluetooth-style names.
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO, HEADPHONE: STEREO, "bluez_sink.aa.bb": STEREO})
+    ready(command, HEADPHONE)
+    assert not graph.linked(DAC) and not graph.linked("bluez_sink.aa.bb")
+
+# A Bluetooth device whose name also says "headset" must not stack both bonuses
+# past the wired headphone jack: the codec re-encodes, so wired stays preferred.
+with session() as (graph, command):
+    HEADPHONE = "analog.headphone"
+    BLUETOOTH_HEADSET = "bluez_sink.aa.bb.headset"
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO}, default=SPEAKER)
+    ready(command, SPEAKER)
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO, HEADPHONE: STEREO, BLUETOOTH_HEADSET: STEREO})
+    ready(command, HEADPHONE)
+    assert graph.linked(HEADPHONE) and not graph.linked(BLUETOOTH_HEADSET)
+
+# Kernel DisplayPort names like "dp1" keep the dp penalty: digits delimit the
+# token, so a newcomer dp output cannot outrank an equally penalized hdmi one.
+with session() as (graph, command):
+    graph.write(sinks={"hdmi.tv": STEREO}, default="hdmi.tv")
+    ready(command, "hdmi.tv")
+    graph.write(sinks={"hdmi.tv": STEREO, "dp1": STEREO})
+    ready(command, "hdmi.tv")
+    assert not graph.linked("dp1")
+
 # Run the actual background loop beyond the old saturated stable counter.
 # This specifically prevents a regression to polling only at stable_count % 4.
 with session(loop=True) as (graph, command):

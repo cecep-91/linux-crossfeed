@@ -11,6 +11,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <cerrno>
+#include <chrono>
+#include <thread>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -26,7 +29,6 @@ IpcServer::~IpcServer() {
 
 bool IpcServer::start(const std::string& socket_path) {
     socket_path_ = socket_path;
-    unlink(socket_path_.c_str());
 
     server_fd_ = socket(AF_UNIX, SOCK_STREAM, 0);
     if (server_fd_ < 0) {
@@ -41,10 +43,30 @@ bool IpcServer::start(const std::string& socket_path) {
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
 
+    // Claim the path by binding without unlinking first: bind is atomic, so
+    // of two engines launched in the same instant only one wins the socket
+    // instead of both proceeding to fight over the null sink's links. An
+    // existing path is reclaimed only after a probe rules out a live owner,
+    // so a stale socket from a crashed engine cannot strand the CLI either.
     if (bind(server_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(server_fd_);
-        server_fd_ = -1;
-        return false;
+        bool claimed = false;
+        if (errno == EADDRINUSE) {
+            std::string probe;
+            bool live = false;
+            for (int attempt = 0; attempt < 5 && !live; ++attempt) {
+                if (IpcClient::send_command(socket_path_, "PING", probe) && probe == "PONG") live = true;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!live) {
+                unlink(socket_path_.c_str());
+                claimed = bind(server_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0;
+            }
+        }
+        if (!claimed) {
+            close(server_fd_);
+            server_fd_ = -1;
+            return false;
+        }
     }
 
     chmod(socket_path_.c_str(), 0600);
@@ -179,8 +201,6 @@ static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
        << "  \"buffer_frames\": " << (backend ? backend->get_buffer_frames() : 256) << ",\n"
        << "  \"latency_ms\": " << std::setprecision(2)
        << (backend ? backend->get_reported_latency_us() / 1000.0 : 0.0) << ",\n"
-       << std::setprecision(6)
-       << std::setprecision(2)
        << "  \"preamp_db\": " << params.preamp_db << ",\n"
        << "  \"bypass_follows_trim\": true,\n"
        << "  \"slot_a\": " << (slot_a ? "true" : "false") << ",\n"
@@ -240,19 +260,18 @@ std::string IpcServer::handle_command(const std::string& cmd) {
     if (cmd == "STATUS") {
         return build_status_json(dsp_, backend_);
     } else if (cmd == "TOGGLE") {
-        bool new_state = !dsp_->is_enabled();
-        dsp_->set_enabled(new_state);
-        config_->enabled = new_state;
+        dsp_->set_enabled(!dsp_->is_enabled());
+        config_->enabled = dsp_->is_enabled(); // Persist what the engine holds.
         Config::save_state(*config_);
         return build_status_json(dsp_, backend_);
     } else if (cmd == "ON") {
         dsp_->set_enabled(true);
-        config_->enabled = true;
+        config_->enabled = dsp_->is_enabled();
         Config::save_state(*config_);
         return build_status_json(dsp_, backend_);
     } else if (cmd == "OFF") {
         dsp_->set_enabled(false);
-        config_->enabled = false;
+        config_->enabled = dsp_->is_enabled();
         Config::save_state(*config_);
         return build_status_json(dsp_, backend_);
     } else if (cmd.rfind("PRESET ", 0) == 0) {
@@ -263,7 +282,7 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         if (p) {
             const auto old = dsp_->get_params();
             if (!dsp_->set_all_params(old.sample_rate, p->level_db, p->freq_hz,
-                p->delay_us, p->phase_apf_hz, p->center_trim_db, p->shadow_hz, true, old.enabled, old.limiter))
+                p->delay_us, p->phase_apf_hz, p->center_trim_db, p->shadow_hz, true, old.enabled, old.limiter, old.legacy_voicing))
                 return "{\"error\":\"invalid_parameters\"}";
             const auto applied = dsp_->get_params();
             config_->level_db = applied.level_db;
@@ -273,6 +292,8 @@ std::string IpcServer::handle_command(const std::string& cmd) {
             config_->center_trim_db = applied.center_trim_db;
             config_->shadow_hz = applied.shadow_hz;
             config_->advanced_effects = applied.advanced_effects;
+            config_->limiter = applied.limiter;
+            config_->legacy_voicing = applied.legacy_voicing;
             Config::save_state(*config_);
             return build_status_json(dsp_, backend_);
         } else {
@@ -349,10 +370,14 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         config_->level_db = p.level_db; config_->freq_hz = p.freq_hz;
         config_->delay_us = p.delay_us; config_->phase_apf_hz = p.phase_apf_hz;
         config_->center_trim_db = p.center_trim_db; config_->shadow_hz = p.shadow_hz;
+        // The slot restores limiter and voicing too; persist everything the
+        // recall applied so a restart agrees with what was heard.
+        config_->limiter = p.limiter; config_->legacy_voicing = p.legacy_voicing;
         Config::save_state(*config_);
         return build_status_json(dsp_, backend_);
     } else if (cmd == "METERS") {
-        // One compact line for the fast meter poll; per-channel peaks.
+        // One compact line for the fast meter poll; per-channel peaks. The
+        // decaying envelopes and RMS feed the comparison card's loudness match.
         const auto m = dsp_->get_listening_status();
         const double gr_db =
             m.limiter_gain < 1.0f ? -20.0 * std::log10(static_cast<double>(m.limiter_gain)) : 0.0;
@@ -360,8 +385,12 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         ss << std::fixed << std::setprecision(4)
            << "{\"in_l\":" << m.in_l << ",\"in_r\":" << m.in_r
            << ",\"out_l\":" << m.out_l << ",\"out_r\":" << m.out_r
+           << ",\"env_in_l\":" << m.env_in_l << ",\"env_in_r\":" << m.env_in_r
+           << ",\"env_out_l\":" << m.env_out_l << ",\"env_out_r\":" << m.env_out_r
            << ",\"hold_in_l\":" << m.hold_in_l << ",\"hold_in_r\":" << m.hold_in_r
            << ",\"hold_out_l\":" << m.hold_out_l << ",\"hold_out_r\":" << m.hold_out_r
+           << ",\"rms_out\":" << m.rms_out
+           << ",\"tp_in\":" << m.tp_in << ",\"tp_out\":" << m.tp_out
            << ",\"clip_in\":" << (m.input_clip ? "true" : "false")
            << ",\"clip_out\":" << (m.output_clip ? "true" : "false")
            << ",\"input_invalid\":" << (m.input_invalid ? "true" : "false")

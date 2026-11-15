@@ -93,6 +93,31 @@ with tempfile.TemporaryDirectory(prefix="crossfeed-cli-") as directory:
                 expected_requests.append("STATUS")
         assert requests == expected_requests
 
+    # Single-instance guard: a live engine answering PING stops a second
+    # `run` before it touches the audio server or steals the socket.
+    (root / "crossfeed.sock").unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(str(root / "crossfeed.sock"))
+        server.listen()
+        server.settimeout(5)
+
+        def serve_ping():
+            for _ in range(2):
+                connection, _ = server.accept()
+                with connection:
+                    request = connection.recv(1024).decode().strip()
+                    assert request == "PING", request
+                    connection.sendall(b"PONG\n")
+
+        worker = threading.Thread(target=serve_ping)
+        worker.start()
+        for _ in range(2):
+            result = run("run")
+            assert result.returncode == 0, result.stderr
+            assert "already running" in result.stdout, result.stdout
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+
     # Updater trust: run a COPY of scripts/update.sh from a directory with no
     # .git above it, so the prebuilt-tarball branch is taken. A fake curl in
     # PATH answers every network request from this sandbox; a fake crossfeed

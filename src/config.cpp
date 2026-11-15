@@ -72,22 +72,21 @@ bool Config::load_state(ConfigState& state) {
 
     state.enabled = doc.flag("enabled", state.enabled);
 
-    if (const protocol::Json* field = doc.find("preamp_db"); field && field->type == protocol::Json::Type::Number) {
-        const float value = static_cast<float>(field->number);
-        if (std::isfinite(value)) state.preamp_db = std::clamp(value, -24.0f, 12.0f);
-    }
-    const auto float_field = [&](const char* key, float& target) {
+    // Numeric fields clamp to their DSP ranges at load, like preamp; the DSP
+    // revalidates (including the rate ceiling) when they are applied.
+    const auto float_field = [&](const char* key, float& target, float low, float high) {
         if (const protocol::Json* field = doc.find(key); field && field->type == protocol::Json::Type::Number) {
             const float value = static_cast<float>(field->number);
-            if (std::isfinite(value)) target = value;
+            if (std::isfinite(value)) target = std::clamp(value, low, high);
         }
     };
-    float_field("level_db", state.level_db);
-    float_field("freq_hz", state.freq_hz);
-    float_field("delay_us", state.delay_us);
-    float_field("phase_apf_hz", state.phase_apf_hz);
-    float_field("center_trim_db", state.center_trim_db);
-    float_field("shadow_hz", state.shadow_hz);
+    float_field("preamp_db", state.preamp_db, -24.0f, 12.0f);
+    float_field("level_db", state.level_db, MIN_LEVEL_DB, MAX_LEVEL_DB);
+    float_field("freq_hz", state.freq_hz, MIN_FREQ_HZ, MAX_FREQ_HZ);
+    float_field("delay_us", state.delay_us, MIN_DELAY_US, MAX_DELAY_US);
+    float_field("phase_apf_hz", state.phase_apf_hz, MIN_PHASE_APF_HZ, MAX_PHASE_APF_HZ);
+    float_field("center_trim_db", state.center_trim_db, MIN_CENTER_TRIM_DB, MAX_CENTER_TRIM_DB);
+    float_field("shadow_hz", state.shadow_hz, MIN_SHADOW_HZ, MAX_SHADOW_HZ);
 
     state.advanced_effects = doc.flag("advanced_effects", state.advanced_effects);
     state.limiter = doc.flag("limiter", state.limiter);

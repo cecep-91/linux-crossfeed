@@ -795,6 +795,140 @@ static void test_lookahead_limiter() {
                 assert(out[i] == in[i]); // Gain is exactly unity below the ceiling.
         }
     }
+
+    // (d) Inter-sample overs above the ceiling engage the limiter even when
+    // every individual sample sits below it.
+    {
+        CrossfeedDSP dsp;
+        assert(dsp.set_all_params(48000.0f, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f,
+                                  false, false, true));
+        constexpr size_t BLOCK = 256;
+        std::vector<float> in(BLOCK * 2), out(BLOCK * 2);
+        // Flat-top pattern: every sample is 0.95, but the 4x interpolation
+        // between the two 0.95 crests overshoots to ~1.033.
+        static const float pattern[4] = {0.3f, 1.0f, 1.0f, 0.3f};
+        for (size_t i = 0; i < BLOCK; ++i) {
+            const float v = 0.95f * pattern[i % 4];
+            in[2 * i] = v;
+            in[2 * i + 1] = v;
+        }
+        for (int b = 0; b < 40; ++b)
+            dsp.process_interleaved(in.data(), out.data(), BLOCK);
+        const auto meters = dsp.get_listening_status();
+        assert(meters.limiter_gain < 0.99f); // The over between samples reduced gain.
+        assert(meters.tp_out < 1.0f);        // Output true peak held below 0 dBFS.
+        assert(meters.tp_out > 0.9f);        // It limits, it does not mute.
+    }
+}
+
+// An unsupported negotiated rate must keep audio in dry fallback without
+// blocking control updates; the last valid rate stays prepared.
+static void test_control_updates_during_unsupported_rate() {
+    std::cout << "[TEST] Control updates survive an unsupported negotiated rate...\n";
+    CrossfeedDSP dsp;
+    assert(dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, true, true));
+    dsp.request_sample_rate(384000);
+    assert(!dsp.service_sample_rate());
+    assert(dsp.set_level_db(-20.0f));
+    dsp.set_enabled(false);
+    assert(dsp.get_level_db() == -20.0f && !dsp.is_enabled());
+    assert(dsp.get_sample_rate() == 48000.0f); // Coefficients keep the last valid rate.
+    dsp.request_sample_rate(48000);
+    assert(dsp.service_sample_rate());
+    assert(dsp.get_level_db() == -20.0f && !dsp.is_enabled()); // Writes were not lost.
+}
+
+// Publishing identical audio (slot stores, meter resets) must not trigger a
+// fade between two engines that sound the same.
+static void test_generation_skips_identical_publishes() {
+    std::cout << "[TEST] Identical publishes keep the generation...\n";
+    CrossfeedDSP dsp;
+    assert(dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, true, true));
+    const uint64_t generation = dsp.get_params().generation;
+    assert(dsp.store_slot(0));
+    assert(dsp.get_params().generation == generation);
+    dsp.reset_meters();
+    assert(dsp.get_params().generation == generation);
+    assert(dsp.set_level_db(-20.0f));                 // Audible change bumps.
+    assert(dsp.get_params().generation == generation + 1);
+    assert(dsp.set_preamp_db(-3.0f));                 // Preamp crossfades too.
+    assert(dsp.get_params().generation == generation + 2);
+    assert(dsp.recall_slot(0));                       // Different sound bumps.
+    assert(dsp.get_params().generation == generation + 3);
+    assert(dsp.recall_slot(0));                       // Identical recall does not.
+    assert(dsp.get_params().generation == generation + 3);
+    assert(dsp.get_level_db() == -10.0f);
+}
+
+// An unsupported negotiated rate keeps processing on the passthrough path, so
+// the envelopes must decay at that rate; a decay latched at unity would pin
+// every channel at the first transient until a supported rate returns.
+static void test_meter_envelopes_unsupported_rate() {
+    std::cout << "[TEST] Meter envelopes decay at an unsupported negotiated rate...\n";
+    CrossfeedDSP dsp;
+    dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, false, false);
+    dsp.request_sample_rate(384000);
+    constexpr size_t B = 512;
+    std::vector<float> in(B * 2, 0.0f), out(B * 2);
+    in[0] = in[1] = 1.0f;
+    dsp.process_interleaved(in.data(), out.data(), B);
+    assert(out[0] == 1.0f && out[1] == 1.0f); // Unprepared rate: dry passthrough.
+    std::fill(in.begin(), in.end(), 0.0f);
+    dsp.process_interleaved(in.data(), out.data(), B);
+    assert(dsp.get_listening_status().env_in_l > 0.99f); // The transient is kept.
+    for (int block = 0; block < 100; ++block)
+        dsp.process_interleaved(in.data(), out.data(), B);
+    // ~24 dB/s at 384 kHz: 100 blocks of 512 samples is ~0.13 s ≈ -3.2 dB.
+    const float env = dsp.get_listening_status().env_in_l;
+    assert(env < 0.9f && env > 0.5f);
+}
+
+// The explicit reset clears engine state; envelope peaks and holds published
+// before it must not survive as phantom levels in telemetry.
+static void test_reset_clears_meter_envelopes() {
+    std::cout << "[TEST] Explicit reset clears meter envelopes and holds...\n";
+    CrossfeedDSP dsp;
+    dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, false, false);
+    constexpr size_t B = 64;
+    std::vector<float> in(B * 2, 0.0f), out(B * 2);
+    in[0] = in[1] = 1.0f;
+    dsp.process_interleaved(in.data(), out.data(), B);
+    assert(dsp.get_listening_status().env_in_l > 0.99f); // Decays within the block.
+    assert(dsp.get_listening_status().hold_in_l == 1.0f);
+    dsp.reset();
+    std::fill(in.begin(), in.end(), 0.0f);
+    dsp.process_interleaved(in.data(), out.data(), B);
+    assert(dsp.get_listening_status().env_in_l == 0.0f);
+    assert(dsp.get_listening_status().hold_in_l == 0.0f);
+}
+
+// Decaying envelopes keep transients visible to telemetry polls that run
+// slower than the audio quantum.
+static void test_meter_envelopes() {
+    std::cout << "[TEST] Decaying meter envelopes catch transients across blocks...\n";
+    CrossfeedDSP dsp;
+    dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, false, false);
+    constexpr size_t B = 64;
+    std::vector<float> in(B * 2, 0.0f), out(B * 2);
+    in[0] = in[1] = 1.0f; // One loud sample in an otherwise silent block.
+    dsp.process_interleaved(in.data(), out.data(), B);
+    std::fill(in.begin(), in.end(), 0.0f);
+    dsp.process_interleaved(in.data(), out.data(), B);
+    const auto meters = dsp.get_listening_status();
+    assert(meters.in_l == 0.0f);          // Block peak only sees the last block.
+    assert(meters.env_in_l > 0.99f);      // Envelope kept the transient (~24 dB/s).
+    // Long silence decays the envelope toward the floor.
+    for (int block = 0; block < 900; ++block)
+        dsp.process_interleaved(in.data(), out.data(), B);
+    assert(dsp.get_listening_status().env_in_l < 0.05f);
+    // METERS RESET clears the envelopes along with the holds.
+    in[0] = in[1] = 1.0f;
+    dsp.process_interleaved(in.data(), out.data(), B);
+    dsp.reset_meters();
+    std::fill(in.begin(), in.end(), 0.0f);
+    dsp.process_interleaved(in.data(), out.data(), B);
+    assert(dsp.get_listening_status().env_in_l == 0.0f);
+    assert(dsp.get_listening_status().input_hold == 0.0f);
 }
 
 static void test_input_nan_recovery() {
@@ -892,6 +1026,23 @@ static void test_config_fuzz() {
         assert(Config::save_state(next));
     }
 
+    // Out-of-range but finite values clamp to their DSP ranges at load.
+    {
+        std::ofstream out(state);
+        out << "{\"level_db\":6,\"freq_hz\":99999,\"delay_us\":5000,\"phase_apf_hz\":1,"
+               "\"center_trim_db\":9,\"shadow_hz\":-5,\"preamp_db\":40}";
+        out.close();
+        ConfigState loaded;
+        assert(Config::load_state(loaded));
+        assert(loaded.level_db == MAX_LEVEL_DB);
+        assert(loaded.freq_hz == MAX_FREQ_HZ);
+        assert(loaded.delay_us == MAX_DELAY_US);
+        assert(loaded.phase_apf_hz == MIN_PHASE_APF_HZ);
+        assert(loaded.center_trim_db == MAX_CENTER_TRIM_DB);
+        assert(loaded.shadow_hz == MIN_SHADOW_HZ);
+        assert(loaded.preamp_db == 12.0f);
+    }
+
     fs::remove_all(tmp_dir);
     if (!prev_val.empty()) setenv("XDG_CONFIG_HOME", prev_val.c_str(), 1);
     else unsetenv("XDG_CONFIG_HOME");
@@ -920,6 +1071,11 @@ int main() {
     test_denormal_scope();
     test_lookahead_limiter();
     test_input_nan_recovery();
+    test_control_updates_during_unsupported_rate();
+    test_generation_skips_identical_publishes();
+    test_meter_envelopes();
+    test_meter_envelopes_unsupported_rate();
+    test_reset_clears_meter_envelopes();
 
     std::cout << "[TEST] ALSA capture/playback rate guard...\n";
     assert(alsa_rates_match(48000, 48000));
@@ -976,6 +1132,28 @@ int main() {
         }
         assert(tp > sample_peak);       // Inter-sample over detected.
         assert(tp > 0.9f && tp < 1.3f); // Ballpark, not a calibrated reference.
+    }
+    {
+        // Anti-phase channels: a per-sample "louder channel" series would
+        // alternate between L and R and interpolate through values that exist
+        // on neither channel, missing each channel's inter-sample over.
+        CrossfeedDSP dsp;
+        dsp.set_all_params(48000, -10.0f, 700.0f, 280.0f, 1500.0f, -1.5f, 3000.0f, false, false);
+        constexpr size_t B = 256;
+        std::vector<float> in(B * 2), out(B * 2);
+        // L peaks at samples where R dips and vice versa; each channel's
+        // 0.95/0.285 flat-top overshoots to ~1.033 on its own.
+        static const float l_pattern[4] = {0.3f, 1.0f, 1.0f, 0.3f};
+        static const float r_pattern[4] = {1.0f, -0.3f, -0.3f, 1.0f};
+        for (int block = 0; block < 8; ++block) {
+            for (size_t i = 0; i < B; ++i) {
+                in[2 * i] = 0.95f * l_pattern[i % 4];
+                in[2 * i + 1] = 0.95f * r_pattern[i % 4];
+            }
+            dsp.process_interleaved(in.data(), out.data(), B);
+        }
+        const float tp = dsp.get_listening_status().tp_in;
+        assert(tp > 1.02f); // Per-channel interpolation sees the over (~1.033).
     }
 
     std::cout << "========================================" << std::endl;

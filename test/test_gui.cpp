@@ -462,12 +462,14 @@ int main(int argc, char** argv) {
         assert(std::abs(ch.hold_db - -30.0206f) < 0.05f);
         Meter::update_channel(ch, 0.0f, 100000); // Long silence: floor.
         assert(ch.hold_db == Meter::FLOOR_DB);
-        Meter::update_channel(ch, 2.0f, 100001); // Over-range clamps to 0 dBFS.
-        assert(ch.peak_db == 0.0f && ch.hold_db == 0.0f);
+        Meter::update_channel(ch, 2.0f, 100001); // Over-range stays visible, not clamped.
+        assert(std::abs(ch.peak_db - 6.0206f) < 0.01f);
+        assert(std::abs(ch.hold_db - 6.0206f) < 0.01f);
 
         crossfeed::CrossfeedGuiApp meter_app(true);
         meter_app.build_ui();
         assert(meter_app.input_meter.widget && meter_app.output_meter.widget);
+        // Without envelope fields (older engine) the block peaks drive bars.
         meter_app.apply_meters("{\"in_l\":0.5,\"in_r\":0.25,\"out_l\":0.4,\"out_r\":0.1,"
                                "\"hold_in_l\":0.5,\"hold_in_r\":0.25,\"hold_out_l\":0.4,"
                                "\"hold_out_r\":0.1,\"clip_in\":false,\"clip_out\":true,"
@@ -476,6 +478,13 @@ int main(int argc, char** argv) {
         assert(std::abs(meter_app.state.limiting_db - 2.5) < 1e-3);
         assert(std::abs(meter_app.input_meter.left.peak_db - -6.0206f) < 0.01f);
         assert(std::abs(meter_app.input_meter.right.peak_db - -12.0412f) < 0.01f);
+        // With envelope fields they take precedence over the block peaks.
+        meter_app.apply_meters("{\"in_l\":0.0,\"in_r\":0.0,\"out_l\":0.0,\"out_r\":0.0,"
+                               "\"env_in_l\":0.7,\"env_in_r\":0.35,\"env_out_l\":0.6,"
+                               "\"env_out_r\":0.3,\"clip_in\":false,\"clip_out\":false,"
+                               "\"input_invalid\":false,\"gr_db\":0}");
+        assert(std::abs(meter_app.input_meter.left.peak_db - -3.098f) < 0.01f);
+        assert(std::abs(meter_app.input_meter.right.peak_db - -9.118f) < 0.01f);
         settle();
         // Loudness-match math: pure delta helper.
         assert(std::abs(crossfeed::CrossfeedGuiApp::match_db_delta(0.5f, 0.5f)) < 1e-6);

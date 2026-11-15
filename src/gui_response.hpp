@@ -386,11 +386,12 @@ public:
     static constexpr float HOLD_DECAY_DB_PER_S = 24.0f; // ~2.5 s over the window.
 
     // Pure state transition, unit-tested without GTK: convert a linear peak
-    // to dB, latch the hold, and decay it based on elapsed wall time.
+    // to dB, latch the hold, and decay it based on elapsed wall time. Overs
+    // past 0 dBFS stay visible as positive values instead of clamping.
     static void update_channel(Channel& channel, float linear_peak, gint64 now_ms) {
         float db = FLOOR_DB;
         if (linear_peak > 0.0f && std::isfinite(linear_peak))
-            db = std::max(FLOOR_DB, std::min(0.0f, 20.0f * std::log10(linear_peak)));
+            db = std::max(FLOOR_DB, 20.0f * std::log10(linear_peak));
         channel.peak_db = db;
         if (db >= channel.hold_db) {
             channel.hold_db = db;

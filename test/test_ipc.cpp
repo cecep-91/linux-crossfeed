@@ -171,6 +171,29 @@ int main() {
     dsp.request_sample_rate(48000);
     assert(dsp.service_sample_rate());
     assert(dsp.get_params().freq_hz == 2000.0f);
+    // Presets must keep the active voicing mode (not silently reset it to the
+    // legacy default) and persist everything they applied.
+    assert(send("SET flat=1").find("error") == std::string::npos);
+    assert(!dsp.get_params().legacy_voicing);
+    assert(send("PRESET bs2b").find("error") == std::string::npos);
+    assert(!dsp.get_params().legacy_voicing);
+    assert(send("STATUS").find("\"legacy_voicing\": false") != std::string::npos);
+    {
+        ConfigState saved_voicing;
+        assert(Config::load_state(saved_voicing) && !saved_voicing.legacy_voicing);
+    }
+    // A/B recall restores limiter and voicing with the slot; the saved state
+    // must agree with what the engine is now playing.
+    assert(send("SET limiter=1").find("error") == std::string::npos);
+    assert(send("AB STORE A").find("\"slot_a\": true") != std::string::npos);
+    assert(send("SET limiter=0").find("error") == std::string::npos);
+    assert(send("SET legacy=1").find("error") == std::string::npos);
+    assert(send("AB A").find("error") == std::string::npos);
+    assert(dsp.get_limiter() && !dsp.get_params().legacy_voicing);
+    {
+        ConfigState saved_ab;
+        assert(Config::load_state(saved_ab) && saved_ab.limiter && !saved_ab.legacy_voicing);
+    }
     // Fuzz: hostile inputs must produce clean errors, never crashes.
     assert(send("SET bogus=1").find("unknown_parameter") != std::string::npos);
     assert(send("SET level=nan").find("invalid_number") != std::string::npos);
@@ -227,13 +250,20 @@ int main() {
                saved_apps.excluded_apps[0] == "mpv");
     }
     {
+        // rms_out feeds the GUI loudness match; it must reflect processed audio.
+        std::vector<float> in(256 * 2), out(256 * 2);
+        for (size_t i = 0; i < 256; ++i) { in[2 * i] = in[2 * i + 1] = 0.5f; }
+        dsp.process_interleaved(in.data(), out.data(), 256);
         const std::string meters = send("METERS");
         protocol::Json doc;
         assert(protocol::parse(meters, doc) && doc.type == protocol::Json::Type::Object);
-        for (const char* key : {"in_l", "in_r", "out_l", "out_r", "hold_in_l", "hold_in_r",
-                                "hold_out_l", "hold_out_r", "clip_in", "clip_out",
-                                "input_invalid", "gr_db"})
+        for (const char* key : {"in_l", "in_r", "out_l", "out_r", "env_in_l", "env_in_r",
+                                "env_out_l", "env_out_r", "hold_in_l", "hold_in_r",
+                                "hold_out_l", "hold_out_r", "rms_out", "tp_in", "tp_out",
+                                "clip_in", "clip_out", "input_invalid", "gr_db"})
             assert(doc.find(key));
+        assert(doc.numeric("rms_out", -1.0) > 0.0);
+        assert(doc.numeric("tp_out", -1.0) > 0.0);
         assert(!doc.flag("clip_in", true) && !doc.flag("clip_out", true));
         assert(doc.numeric("gr_db", -1.0) == 0.0);
     }

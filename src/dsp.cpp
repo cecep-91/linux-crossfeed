@@ -7,6 +7,33 @@ namespace crossfeed {
 
 constexpr double PI = 3.14159265358979323846;
 
+// Catmull-Rom interpolation between p1..p2 with neighbors p0/p3; can overshoot
+// the endpoints, which is exactly what a cheap true-peak estimate needs.
+static inline float catmull_rom(float p0, float p1, float p2, float p3, float t) noexcept {
+    const float t2 = t * t, t3 = t2 * t;
+    return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
+                   (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                   (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+}
+
+// Slide a 4-sample signal history by one sample.
+static inline void tp_push4(float* history, float sample) noexcept {
+    history[0] = history[1];
+    history[1] = history[2];
+    history[2] = history[3];
+    history[3] = sample;
+}
+
+// True-peak estimate over one history: the endpoints of the p1..p2 segment
+// plus three interpolated phases (4x oversampling). Called with a complete
+// 4-sample window only.
+static inline float tp_segment(const float* h) noexcept {
+    float peak = std::max(std::abs(h[1]), std::max(std::abs(h[2]), std::abs(h[3])));
+    for (int phase = 1; phase <= 3; ++phase)
+        peak = std::max(peak, std::abs(catmull_rom(h[0], h[1], h[2], h[3], phase * 0.25f)));
+    return peak;
+}
+
 CrossfeedDSP::CrossfeedDSP() {
     recompute_coeffs(control_params_);
     requested_params_ = control_params_;
@@ -38,8 +65,13 @@ bool CrossfeedDSP::normalize_params(FilterParams& p) {
 }
 
 bool CrossfeedDSP::publish_locked(FilterParams p) {
+    // An unsupported negotiated rate keeps audio in dry fallback, but must not
+    // block control updates: only a valid requested rate moves the control
+    // rate, so parameters stay adjustable (at the last valid rate) until the
+    // graph negotiates something the DSP can prepare.
     const uint32_t requested = requested_rate_.load(std::memory_order_acquire);
-    if (requested != 0) p.sample_rate = static_cast<float>(requested);
+    if (requested != 0 && valid_sample_rate(static_cast<float>(requested)))
+        p.sample_rate = static_cast<float>(requested);
     if (!valid_sample_rate(p.sample_rate) || !std::isfinite(p.level_db) ||
         !std::isfinite(p.freq_hz) || !std::isfinite(p.delay_us) ||
         !std::isfinite(p.phase_apf_hz) || !std::isfinite(p.center_trim_db) ||
@@ -56,7 +88,13 @@ bool CrossfeedDSP::publish_locked(FilterParams p) {
     requested_params_.shadow_hz = std::clamp(p.shadow_hz, MIN_SHADOW_HZ, MAX_SHADOW_HZ);
 
     if (!normalize_params(p)) return false;
-    p.generation = control_params_.generation + 1;
+    // A publish that sounds identical (slot stores, meter resets) must not
+    // trigger a 20 ms fade between two engines producing the same output.
+    const bool audible_change = !same_sound(control_params_, p) ||
+        control_params_.sample_rate != p.sample_rate ||
+        control_params_.enabled != p.enabled ||
+        control_params_.preamp_db != p.preamp_db;
+    p.generation = audible_change ? control_params_.generation + 1 : control_params_.generation;
     recompute_coeffs(p);
     for (unsigned slot = 0; slot < 2; ++slot) {
         auto& saved = control_snapshot_.slots[slot];
@@ -358,17 +396,37 @@ bool CrossfeedDSP::begin_block() noexcept {
     }
     if (meter_revision_ != pending_snapshot_.meter_reset) {
         meters_ = ListeningStatus{};
+        env_in_l_ = env_in_r_ = env_out_l_ = env_out_r_ = 0.0f;
         meter_revision_ = pending_snapshot_.meter_reset;
     }
     const bool reset = reset_requested_.exchange(false, std::memory_order_acquire);
+    if (reset) {
+        // An explicit reset clears the engines below; stale envelope peaks and
+        // holds from before it would read as phantom levels in telemetry. The
+        // fault latches (clips, invalid input) report history, not level, and
+        // stay put until METERS RESET clears them.
+        env_in_l_ = env_in_r_ = env_out_l_ = env_out_r_ = 0.0f;
+        meters_.env_in_l = meters_.env_in_r = meters_.env_out_l = meters_.env_out_r = 0.0f;
+        meters_.input_hold = meters_.output_hold = 0.0f;
+        meters_.hold_in_l = meters_.hold_in_r = 0.0f;
+        meters_.hold_out_l = meters_.hold_out_r = 0.0f;
+    }
     const uint32_t rate = requested_rate_.load(std::memory_order_acquire);
     if (rate != 0 && pending_params_.sample_rate != static_cast<float>(rate)) {
         // Do not use coefficients or delay histories belonging to another rate.
         awaiting_rate_ = true;
         started_ = false;
         fade_remaining_ = 0;
+        // Meters still run on the passthrough path, so the envelope must decay
+        // at the rate actually in effect — the prepared rate is stale here and
+        // would leave meter_decay_ latched at unity, pinning every envelope at
+        // whatever transient came first.
+        meter_decay_ = std::max(0.0f, 1.0f - 2.7637f / static_cast<float>(rate));
         return false;
     }
+    // Envelope decay of ~24 dB/s as a per-sample multiplier: the first-order
+    // expansion of 10^(-24/(20*rate)) needs no pow on this thread.
+    meter_decay_ = 1.0f - 2.7637f / pending_params_.sample_rate;
     if (input_reset_pending_) {
         // Sanitization keeps new poison out of the filters; any state the bad
         // data already reached is cleared once, at a block boundary, without
@@ -421,6 +479,9 @@ void CrossfeedDSP::configure_limiter(float sample_rate) noexcept {
     lim_hold_.configure(lookahead);
     lim_ring_l_.reset();
     lim_ring_r_.reset();
+    std::fill(lim_tp_l_, lim_tp_l_ + 4, 0.0f);
+    std::fill(lim_tp_r_, lim_tp_r_ + 4, 0.0f);
+    lim_tp_fill_ = 0;
     // The hold turns a crest into a step L samples early; one one-pole with
     // k/L per sample converges as e^-k, so k = 18 leaves ~1e-8 of the step
     // by the time the crest emerges — no exp/pow on the audio thread.
@@ -450,11 +511,21 @@ void CrossfeedDSP::process_sample(float l, float r, float& out_l, float& out_r) 
     // preamp, so crossfading engines sum before limiting). The delayed samples
     // meet the current, fully-converged envelope: the attack window matches
     // the lookahead, so a peak's required gain is reached before it emerges.
-    // Rings stay warm even while the stage is off; only envelope math is gated.
+    // Rings and inter-sample histories stay warm even while the stage is off;
+    // only envelope math is gated.
     const float lim_delayed_l = lim_ring_l_.process(out_l);
     const float lim_delayed_r = lim_ring_r_.process(out_r);
+    tp_push4(lim_tp_l_, out_l);
+    tp_push4(lim_tp_r_, out_r);
+    if (lim_tp_fill_ < 4) ++lim_tp_fill_;
     if (limiter_on_) {
-        const float link = std::max(std::abs(out_l), std::abs(out_r));
+        float link = std::max(std::abs(out_l), std::abs(out_r));
+        if (lim_tp_fill_ >= 4) {
+            // The inter-sample estimate of the segment ending one sample ago
+            // is complete here; both of its samples have yet to emerge from
+            // the ring, so the attack still converges before it is heard.
+            link = std::max(link, std::max(tp_segment(lim_tp_l_), tp_segment(lim_tp_r_)));
+        }
         const float hold = lim_hold_.process(link);
         const float required = hold > LIMITER_CEILING_LINEAR ? LIMITER_CEILING_LINEAR / hold : 1.0f;
         const float coef = required < lim_env_ ? lim_attack_coef_ : lim_release_coef_;
@@ -563,61 +634,52 @@ ListeningStatus CrossfeedDSP::get_listening_status() const {
     return meter_buffers_[meter_read_];
 }
 
-// Catmull-Rom interpolation between p1..p2 with neighbors p0/p3; can overshoot
-// the endpoints, which is exactly what a cheap true-peak estimate needs.
-static inline float catmull_rom(float p0, float p1, float p2, float p3, float t) noexcept {
-    const float t2 = t * t, t3 = t2 * t;
-    return 0.5f * ((2.0f * p1) + (-p0 + p2) * t +
-                   (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
-                   (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
-}
-
 void CrossfeedDSP::meter_sample(float l, float r, float out_l, float out_r) noexcept {
-    const float input = std::max(std::abs(l), std::abs(r));
-    const float output = std::max(std::abs(out_l), std::abs(out_r));
-    if (std::abs(l) > block_in_l_) block_in_l_ = std::abs(l);
-    if (std::abs(r) > block_in_r_) block_in_r_ = std::abs(r);
-    if (std::abs(out_l) > block_out_l_) block_out_l_ = std::abs(out_l);
-    if (std::abs(out_r) > block_out_r_) block_out_r_ = std::abs(out_r);
+    const float al = std::abs(l), ar = std::abs(r);
+    const float aol = std::abs(out_l), aor = std::abs(out_r);
+    if (al > block_in_l_) block_in_l_ = al;
+    if (ar > block_in_r_) block_in_r_ = ar;
+    if (aol > block_out_l_) block_out_l_ = aol;
+    if (aor > block_out_r_) block_out_r_ = aor;
+    // Decay envelopes: a telemetry poll slower than the audio quantum still
+    // sees any transient that rose above the decaying maximum.
+    env_in_l_ = std::max(al, env_in_l_ * meter_decay_);
+    env_in_r_ = std::max(ar, env_in_r_ * meter_decay_);
+    env_out_l_ = std::max(aol, env_out_l_ * meter_decay_);
+    env_out_r_ = std::max(aor, env_out_r_ * meter_decay_);
     block_rms_sum_ += static_cast<double>(out_l) * out_l + static_cast<double>(out_r) * out_r;
     ++block_frames_;
-    // True-peak: Catmull-Rom midpoints between the last two samples of each
-    // channel pair (3 of 4 phases; phase 0 is the sample itself). The kernel
-    // can overshoot its endpoints, which linear interpolation never does.
+    // True-peak: per-channel Catmull-Rom midpoints between the p1..p2 segment
+    // of a 4-sample window (3 of 4 phases; endpoints cover phase 0). The
+    // kernel can overshoot its endpoints, which linear interpolation never
+    // does; channels stay separate so anti-phase content cannot cancel.
     if (tp_hist_fill_ < 4) {
-        tp_hist_in_[tp_hist_fill_] = std::abs(l) > std::abs(r) ? l : r;
-        tp_hist_out_[tp_hist_fill_] = std::abs(out_l) > std::abs(out_r) ? out_l : out_r;
+        tp_in_l_[tp_hist_fill_] = l;
+        tp_in_r_[tp_hist_fill_] = r;
+        tp_out_l_[tp_hist_fill_] = out_l;
+        tp_out_r_[tp_hist_fill_] = out_r;
         ++tp_hist_fill_;
         if (tp_hist_fill_ == 4) {
-            block_tp_in_ = std::max(block_tp_in_, std::max(std::abs(tp_hist_in_[1]), std::abs(tp_hist_in_[2])));
-            block_tp_out_ = std::max(block_tp_out_, std::max(std::abs(tp_hist_out_[1]), std::abs(tp_hist_out_[2])));
+            block_tp_in_ = std::max(block_tp_in_,
+                std::max(tp_segment(tp_in_l_), tp_segment(tp_in_r_)));
+            block_tp_out_ = std::max(block_tp_out_,
+                std::max(tp_segment(tp_out_l_), tp_segment(tp_out_r_)));
         }
         return;
     }
-    tp_hist_in_[0] = tp_hist_in_[1];
-    tp_hist_in_[1] = tp_hist_in_[2];
-    tp_hist_in_[2] = tp_hist_in_[3];
-    tp_hist_in_[3] = std::abs(l) > std::abs(r) ? l : r;
-    tp_hist_out_[0] = tp_hist_out_[1];
-    tp_hist_out_[1] = tp_hist_out_[2];
-    tp_hist_out_[2] = tp_hist_out_[3];
-    tp_hist_out_[3] = std::abs(out_l) > std::abs(out_r) ? out_l : out_r;
-    block_tp_in_ = std::max(block_tp_in_, std::abs(tp_hist_in_[2]));
-    block_tp_out_ = std::max(block_tp_out_, std::abs(tp_hist_out_[2]));
-    for (int phase = 1; phase <= 3; ++phase) {
-        const float t = phase * 0.25f;
-        block_tp_in_ = std::max(block_tp_in_,
-            std::abs(catmull_rom(tp_hist_in_[0], tp_hist_in_[1], tp_hist_in_[2], tp_hist_in_[3], t)));
-        block_tp_out_ = std::max(block_tp_out_,
-            std::abs(catmull_rom(tp_hist_out_[0], tp_hist_out_[1], tp_hist_out_[2], tp_hist_out_[3], t)));
-    }
+    tp_push4(tp_in_l_, l);
+    tp_push4(tp_in_r_, r);
+    tp_push4(tp_out_l_, out_l);
+    tp_push4(tp_out_r_, out_r);
+    block_tp_in_ = std::max(block_tp_in_, std::max(tp_segment(tp_in_l_), tp_segment(tp_in_r_)));
+    block_tp_out_ = std::max(block_tp_out_, std::max(tp_segment(tp_out_l_), tp_segment(tp_out_r_)));
     // Clip flagging uses the true-peak estimate: inter-sample overs count.
     meters_.input_clip |= block_tp_in_ >= 1.0f;
     meters_.output_clip |= block_tp_out_ >= 1.0f;
-    if (std::isfinite(input)) block_input_peak_ = std::max(block_input_peak_, input);
-    if (std::isfinite(output)) block_output_peak_ = std::max(block_output_peak_, output);
-    meters_.input_clip |= input >= 1 || !std::isfinite(l) || !std::isfinite(r);
-    meters_.output_clip |= output >= 1 || !std::isfinite(out_l) || !std::isfinite(out_r);
+    if (std::isfinite(al) && std::isfinite(ar)) block_input_peak_ = std::max(block_input_peak_, std::max(al, ar));
+    if (std::isfinite(aol) && std::isfinite(aor)) block_output_peak_ = std::max(block_output_peak_, std::max(aol, aor));
+    meters_.input_clip |= std::max(al, ar) >= 1 || !std::isfinite(l) || !std::isfinite(r);
+    meters_.output_clip |= std::max(aol, aor) >= 1 || !std::isfinite(out_l) || !std::isfinite(out_r);
 }
 
 void CrossfeedDSP::publish_meters() noexcept {
@@ -628,6 +690,10 @@ void CrossfeedDSP::publish_meters() noexcept {
     meters_.in_r = block_in_r_;
     meters_.out_l = block_out_l_;
     meters_.out_r = block_out_r_;
+    meters_.env_in_l = env_in_l_;
+    meters_.env_in_r = env_in_r_;
+    meters_.env_out_l = env_out_l_;
+    meters_.env_out_r = env_out_r_;
     meters_.tp_in = block_tp_in_;
     meters_.tp_out = block_tp_out_;
     if (block_frames_ > 0) {

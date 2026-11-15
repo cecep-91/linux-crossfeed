@@ -37,14 +37,53 @@ static inline void run_sys_cmd(const std::string& cmd) {
     }
 }
 
+// True when token appears in lower delimited by non-alphanumerics (or the
+// string edges), so a bare "dp" penalty never fires inside "dragonfly".
+// Digits count as boundaries too: kernel device names like "dp1" must keep
+// the penalty a plain substring match used to give them.
+static bool contains_delimited_token(const std::string& lower, const char* token) {
+    const size_t length = std::strlen(token);
+    size_t pos = lower.find(token);
+    while (pos != std::string::npos) {
+        const char before = pos == 0 ? '\0' : lower[pos - 1];
+        const bool left_ok = pos == 0 || !std::isalnum(static_cast<unsigned char>(before)) ||
+                             std::isdigit(static_cast<unsigned char>(before));
+        const size_t end = pos + length;
+        const char after = end == lower.size() ? '\0' : lower[end];
+        const bool right_ok = end == lower.size() || !std::isalnum(static_cast<unsigned char>(after)) ||
+                              std::isdigit(static_cast<unsigned char>(after));
+        if (left_ok && right_ok) return true;
+        pos = lower.find(token, pos + 1);
+    }
+    return false;
+}
+
+static bool is_crossfeed_sink(const std::string& name) {
+    return name == "crossfeed" || name == "crossfeed_sink" || name == "Crossfeed" || name == "crossfeed-dsp";
+}
+
 static int score_physical_sink(const std::string& name) {
-    if (name.empty()) return -1;
-    if (name == "crossfeed" || name == "crossfeed_sink" || name == "Crossfeed") return -1;
+    if (name.empty() || name.length() > 256) return -1;
+    if (is_crossfeed_sink(name)) return -1;
 
     std::string lower = name;
     for (char& c : lower) c = std::tolower(static_cast<unsigned char>(c));
 
     int score = 1000;
+
+    const bool bluetooth = lower.find("bluez") != std::string::npos ||
+                           lower.find("bluetooth") != std::string::npos ||
+                           lower.find("a2dp") != std::string::npos;
+
+    // Crossfeed is for headphones: an explicit wired headphone output outranks
+    // everything else, including interfaces that may drive monitor speakers.
+    // The bonus never stacks onto a bluetooth link: a headset dongle must not
+    // use its "headset" name to outrank the wired jack the codec re-encodes.
+    if (!bluetooth &&
+        (lower.find("headphone") != std::string::npos || // Covers "headphones".
+         lower.find("headset") != std::string::npos)) {
+        score += 4000;
+    }
 
     // USB Audio Interfaces / DACs (e.g. FiiO, Topping, Schiit, Dragonfly, Focusrite, etc.)
     if (lower.find("usb") != std::string::npos ||
@@ -59,20 +98,12 @@ static int score_physical_sink(const std::string& name) {
         lower.find("rme") != std::string::npos ||
         lower.find("soundblaster") != std::string::npos ||
         lower.find("creative") != std::string::npos) {
-        score += 4000;
-    }
-
-    // Bluetooth Audio (A2DP headphones/headset)
-    if (lower.find("bluez") != std::string::npos ||
-        lower.find("bluetooth") != std::string::npos ||
-        lower.find("a2dp") != std::string::npos) {
         score += 3000;
     }
 
-    // Built-in Headphones / Headset
-    if (lower.find("headphone") != std::string::npos ||
-        lower.find("headphones") != std::string::npos ||
-        lower.find("headset") != std::string::npos) {
+    // Bluetooth headphones: convenient, but the codec re-encodes, so wired
+    // headphone outputs stay ahead of it.
+    if (bluetooth) {
         score += 2500;
     }
 
@@ -90,15 +121,11 @@ static int score_physical_sink(const std::string& name) {
     // HDMI / DisplayPort (least preferred for crossfeed headphone listening)
     if (lower.find("hdmi") != std::string::npos ||
         lower.find("displayport") != std::string::npos ||
-        lower.find("dp") != std::string::npos) {
+        contains_delimited_token(lower, "dp")) {
         score -= 800;
     }
 
     return score;
-}
-
-static bool is_crossfeed_sink(const std::string& name) {
-    return name == "crossfeed" || name == "crossfeed_sink" || name == "Crossfeed" || name == "crossfeed-dsp";
 }
 
 struct OutputRoute { std::string sink, left, right; };
@@ -175,11 +202,14 @@ static bool parse_pw_dump(const std::string& json, DumpView& out) {
     }
 
     // Routes: non-crossfeed sink nodes exposing a known stereo playback pair.
+    // The sink name reaches pw-link and pactl command lines, so it must pass
+    // the same charset gate as any other port name; node.name is arbitrary
+    // client-controlled text and is rejected here before it can travel on.
     const std::pair<const char*, const char*> channels[] = {
         {"playback_FL", "playback_FR"}, {"playback_0", "playback_1"}, {"playback_AUX0", "playback_AUX1"}
     };
     for (const auto& sink : sink_playback) {
-        if (is_crossfeed_sink(sink.first)) continue;
+        if (is_crossfeed_sink(sink.first) || !is_valid_port_name(sink.first)) continue;
         for (const auto& pair : channels) {
             if (sink.second.count(pair.first) && sink.second.count(pair.second)) {
                 out.routes.push_back({sink.first, sink.first + ":" + pair.first, sink.first + ":" + pair.second});
@@ -386,16 +416,26 @@ void PipeWireBackend::activate_routing() {
 }
 
 void PipeWireBackend::unload_null_sink() {
-    // 1. Restore original default sink and move active crossfeed streams back
+    // 1. Restore original default sink and move active crossfeed streams back.
+    // The name is interpolated into pactl command lines, so anything that does
+    // not pass the charset gate is discarded rather than passed to a shell.
     std::string restore_sink = original_default_sink_;
-    if (restore_sink.empty() || restore_sink == "crossfeed" || restore_sink == "Crossfeed") {
+    if (restore_sink.empty() || is_crossfeed_sink(restore_sink)) {
         restore_sink = active_target_sink_;
     }
-    if (restore_sink.empty() || restore_sink == "crossfeed" || restore_sink == "Crossfeed") {
+    if (restore_sink.empty() || is_crossfeed_sink(restore_sink)) {
         restore_sink = find_best_physical_sink();
     }
+    if (!is_valid_port_name(restore_sink)) {
+        // The name reaches pactl command lines, so anything failing the charset
+        // gate is discarded — but streams still need somewhere to land before
+        // the null sink unloads, so fall back to a real physical sink once.
+        std::cerr << "[crossfeed] Refusing to restore malformed sink name.\n";
+        restore_sink = find_best_physical_sink();
+        if (!is_valid_port_name(restore_sink)) restore_sink.clear();
+    }
 
-    if (routing_active_ && !restore_sink.empty() && restore_sink != "crossfeed" && restore_sink != "Crossfeed") {
+    if (routing_active_ && !restore_sink.empty()) {
         std::string move_cmd =
             "cf_idx=$(pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'); "
             "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "

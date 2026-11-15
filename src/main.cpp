@@ -242,6 +242,16 @@ static int cmd_run(int argc, char** argv) {
         }
     }
 
+    // A second engine would steal the control socket and fight the first one
+    // over the null sink's links; refuse instead of stacking instances. This
+    // runs after argument validation so a bad invocation still reports its own
+    // error instead of being masked by the already-running notice.
+    std::string ping;
+    if (IpcClient::send_command(Config::get_socket_path(), "PING", ping) && ping == "PONG") {
+        std::cout << "Crossfeed engine is already running. Use 'crossfeed stop' first.\n";
+        return 0;
+    }
+
     std::cout << "[crossfeed] Starting standalone crossfeed audio engine...\n"
               << "  Backend: " << config.backend << "\n"
               << "  Target: " << config.target_sink << "\n"
@@ -292,10 +302,20 @@ static int cmd_run(int argc, char** argv) {
     });
 
     if (!ipc.start(sock_path)) {
-        std::cerr << "[crossfeed] Warning: Failed to start IPC socket server at " << sock_path << "\n";
-    } else {
-        std::cout << "[crossfeed] IPC control listening at " << sock_path << "\n";
+        // start() only fails against a socket it could not claim: either a
+        // live engine won the bind race (recheck, since the advisory PING above
+        // can miss a simultaneous launch) or the path is unusable. Either way
+        // this process must not run the audio backends without control.
+        std::string probe;
+        if (IpcClient::send_command(sock_path, "PING", probe) && probe == "PONG") {
+            std::cout << "Crossfeed engine is already running. Use 'crossfeed stop' first.\n";
+        } else {
+            std::cerr << "[crossfeed] Error: Failed to start IPC socket server at " << sock_path << "\n";
+        }
+        backend->stop();
+        return probe == "PONG" ? 0 : 1;
     }
+    std::cout << "[crossfeed] IPC control listening at " << sock_path << "\n";
 
     bool ok = backend->run();
 

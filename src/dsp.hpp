@@ -21,7 +21,9 @@ constexpr float MIN_SAMPLE_RATE = 8000.0f;
 constexpr float MAX_SAMPLE_RATE = 192000.0f;
 constexpr float TRANSITION_SECONDS = 0.020f;
 
-// Stereo-linked lookahead brickwall limiter (post-mix, optional).
+// Stereo-linked lookahead brickwall limiter (post-mix, optional). The detector
+// also feeds a 4x Catmull-Rom inter-sample-peak estimate into the peak hold,
+// so the ceiling holds for overshoots between samples, not just sample peaks.
 constexpr float LIMITER_CEILING_LINEAR = 0.988553f; // -0.1 dBFS target
 constexpr float LIMITER_LOOKAHEAD_SECONDS = 0.005f;
 constexpr float LIMITER_RELEASE_SECONDS = 0.080f;
@@ -249,10 +251,16 @@ struct ListeningStatus {
     // Per-channel peaks for real metering (combined fields kept for older clients).
     float in_l = 0, in_r = 0, out_l = 0, out_r = 0;
     float hold_in_l = 0, hold_in_r = 0, hold_out_l = 0, hold_out_r = 0;
-    // 4x-oversampled true peaks (linear; 0 when not computed this block).
+    // 4x-oversampled true peaks, interpolated per channel (linear; 0 when not
+    // computed this block). Per-channel interpolation matters: a series that
+    // switches to the louder channel per sample can miss inter-sample overs
+    // on anti-phase stereo content.
     float tp_in = 0, tp_out = 0;
     // Block RMS of the stereo output (mean of L^2+R^2 over frames).
     float rms_out = 0;
+    // Decaying per-channel peaks (~24 dB/s). Telemetry polls run slower than
+    // the audio quantum; these keep transients visible between polls.
+    float env_in_l = 0, env_in_r = 0, env_out_l = 0, env_out_r = 0;
 };
 
 class CrossfeedDSP {
@@ -373,14 +381,23 @@ private:
     float lim_release_coef_ = 1.0f;
     float limiter_config_rate_ = 0.0f;
     bool limiter_on_ = false;
+    // Pre-ring signal histories for the inter-sample-peak estimate. The
+    // segment they complete is still two samples away from emerging, so the
+    // attack converges before the overshoot leaves the lookahead ring.
+    float lim_tp_l_[4] = {0, 0, 0, 0}, lim_tp_r_[4] = {0, 0, 0, 0};
+    unsigned lim_tp_fill_ = 0;
     void configure_limiter(float sample_rate) noexcept;
 
     uint64_t meter_revision_ = 0;
     ListeningStatus meters_;
     float block_input_peak_ = 0, block_output_peak_ = 0;
     float block_in_l_ = 0, block_in_r_ = 0, block_out_l_ = 0, block_out_r_ = 0;
-    // True-peak state: 4-sample history per channel pair, block maxima.
-    float tp_hist_in_[4] = {0, 0, 0, 0}, tp_hist_out_[4] = {0, 0, 0, 0};
+    // Decaying peak envelopes (~24 dB/s), audio thread only.
+    float env_in_l_ = 0, env_in_r_ = 0, env_out_l_ = 0, env_out_r_ = 0;
+    float meter_decay_ = 1.0f; // Per-sample multiplier at the active rate.
+    // True-peak state: one 4-sample history per channel, block maxima.
+    float tp_in_l_[4] = {0, 0, 0, 0}, tp_in_r_[4] = {0, 0, 0, 0};
+    float tp_out_l_[4] = {0, 0, 0, 0}, tp_out_r_[4] = {0, 0, 0, 0};
     unsigned tp_hist_fill_ = 0;
     float block_tp_in_ = 0, block_tp_out_ = 0;
     double block_rms_sum_ = 0; // Sum of (l^2 + r^2) over the block.
