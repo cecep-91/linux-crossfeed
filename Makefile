@@ -29,6 +29,7 @@ SRCS = src/main.cpp \
        src/protocol.cpp \
        src/ipc.cpp \
        src/gui.cpp \
+       src/gui_bridge.cpp \
        src/ui/window.cpp \
        src/ui/listening.cpp \
        src/ui/library.cpp \
@@ -105,7 +106,7 @@ bin/test_protocol: test/test_protocol.cpp src/protocol.cpp src/protocol.hpp test
 bin/test_response: test/test_response.cpp src/dsp.cpp src/dsp.hpp src/response.hpp src/presets.hpp src/audio_math.hpp Makefile | bin
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -Isrc test/test_response.cpp src/dsp.cpp -o $@
 
-GUI_SRCS = src/gui.cpp src/ui/window.cpp src/ui/listening.cpp src/ui/library.cpp src/ui/response.cpp
+GUI_SRCS = src/gui.cpp src/gui_bridge.cpp src/ui/window.cpp src/ui/listening.cpp src/ui/library.cpp src/ui/response.cpp
 bin/test_gui: test/test_gui.cpp $(GUI_SRCS) src/gui_app.hpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
 	$(CXX) $(CXXFLAGS) $(GTK_CFLAGS) $(LDFLAGS) -Isrc test/test_gui.cpp $(GUI_SRCS) src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(GTK_LIBS) -o $@
 

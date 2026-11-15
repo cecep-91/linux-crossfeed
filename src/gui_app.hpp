@@ -12,6 +12,7 @@
 #include "dsp.hpp"
 #include "presets.hpp"
 #include "gui_response.hpp"
+#include "gui_bridge.hpp"
 #include "user_presets.hpp"
 #include <gtk/gtk.h>
 #include <gdk/gdkkeysyms.h>
@@ -148,30 +149,14 @@ public:
     int binary_check_counter_ = 0;
 
     // Engine bridge: socket I/O and engine subprocess control run on one
-    // worker; replies are marshalled back with g_idle_add. The GUI thread
-    // never blocks on the engine. Requests are FIFO so SET transactions and
-    // the polls that observe them stay ordered.
-    struct BridgeRequest {
-        std::function<std::string()> work;
-        std::function<void(const std::string&)> reply;
-        std::shared_ptr<const std::atomic<bool>> alive;
-    };
-    struct BridgeDelivery {
-        std::shared_ptr<const std::atomic<bool>> alive;
-        std::function<void(const std::string&)> reply;
-        std::string result;
-    };
-    std::thread bridge_thread_;
-    std::mutex bridge_mutex_;
-    std::condition_variable bridge_cv_;
-    std::deque<std::unique_ptr<BridgeRequest>> bridge_queue_;
-    bool bridge_stopping_ = false;
+    // worker; replies are marshalled back with a 20 ms drain timer. The GUI
+    // thread never blocks on the engine. Requests are FIFO so SET
+    // transactions and the polls that observe them stay ordered.
+    GuiBridge bridge_;
     bool poll_in_flight_ = false;         // Main thread only.
     bool engine_action_pending_ = false;  // Main thread only.
     bool first_refresh_ = true;           // Main thread only.
     GtkWidget* stopped_start_button_ = nullptr;
-    std::deque<std::unique_ptr<BridgeDelivery>> bridge_done_; // Completed work.
-    guint bridge_dispatch_id = 0; // Main-thread drain timer.
 
     // Tray Indicator
     AppIndicator* indicator = nullptr;
@@ -242,10 +227,10 @@ public:
     ~CrossfeedGuiApp();
 
     static std::string get_self_executable_path();
-    static gboolean on_bridge_dispatch(gpointer user_data);
-    void bridge_post(std::function<std::string()> work, std::function<void(const std::string&)> reply);
-    void bridge_worker_loop();
-    void bridge_stop();
+    void bridge_post(std::function<std::string()> work, std::function<void(const std::string&)> reply) {
+        bridge_.post(alive_flag_, std::move(work), std::move(reply));
+    }
+    void bridge_stop() { bridge_.stop(); }
     void set_engine_action_pending(bool pending);
     static void parse_engine_state(const std::string& resp, GuiEngineState& out_state);
     static std::string format_friendly_sink_name(const std::string& raw);
