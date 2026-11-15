@@ -11,7 +11,7 @@ namespace crossfeed {
 
 CrossfeedGuiApp* CrossfeedGuiApp::instance = nullptr;
 
-CrossfeedGuiApp::CrossfeedGuiApp(bool preview) : preview_mode(preview) {
+CrossfeedGuiApp::CrossfeedGuiApp(bool preview) : tray_(*this), preview_mode(preview) {
     instance = this;
     if (!preview) show_comparison = load_comparison_preference();
     std::error_code library_ec;
@@ -47,7 +47,6 @@ CrossfeedGuiApp::~CrossfeedGuiApp() {
     if (upgrade_thread_.joinable()) upgrade_thread_.join();
     if (slider_ipc_timeout_id) g_source_remove(slider_ipc_timeout_id);
     if (poll_timeout_id) g_source_remove(poll_timeout_id);
-    if (indicator) g_object_unref(indicator);
     instance = nullptr;
 }
 
@@ -499,22 +498,6 @@ std::string CrossfeedGuiApp::about_shortcuts_text() {
     return text;
 }
 
-void CrossfeedGuiApp::maybe_notify_tray() {
-    // First run only: tell the user audio keeps playing from the tray.
-    if (preview_mode || tray_notice_done_ || !indicator || !g_app) return;
-    tray_notice_done_ = true;
-    if (load_tray_notice_shown()) return;
-    GNotification* note = g_notification_new("Crossfeed is running in the tray");
-    g_notification_set_body(note,
-        "Closing the window hides it; your audio keeps playing. "
-        "Quit from the tray menu when you are done listening.");
-    g_notification_set_priority(note, G_NOTIFICATION_PRIORITY_LOW);
-    g_application_send_notification(G_APPLICATION(g_app), "crossfeed-tray-hint", note);
-    g_object_unref(note);
-    // A failed preference save only means the hint may reappear next launch.
-    (void)save_tray_notice_shown(true);
-}
-
 void CrossfeedGuiApp::update_ui() {
     suppress_events = true;
 
@@ -524,18 +507,7 @@ void CrossfeedGuiApp::update_ui() {
         gtk_stack_set_visible_child_name(GTK_STACK(main_stack), "stopped");
         if (fallback_pill) gtk_widget_hide(fallback_pill);
 
-        if (indicator) {
-            app_indicator_set_icon_full(indicator, "audio-volume-muted", "Crossfeed stopped");
-        }
-        if (tray_status_item) {
-            gtk_menu_item_set_label(GTK_MENU_ITEM(tray_status_item), "Crossfeed: Stopped");
-        }
-        if (tray_engine_item) {
-            gtk_menu_item_set_label(GTK_MENU_ITEM(tray_engine_item), "Start Engine");
-        }
-        if (tray_toggle_item) {
-            gtk_widget_set_sensitive(tray_toggle_item, FALSE);
-        }
+        tray_.apply_stopped();
     } else {
         gtk_widget_show(enable_box);
         if (master_switch) {
@@ -547,7 +519,7 @@ void CrossfeedGuiApp::update_ui() {
             }
         }
         gtk_stack_set_visible_child_name(GTK_STACK(main_stack), "controls");
-        maybe_notify_tray();
+        tray_.maybe_notify();
 
         // Update primary sliders
         if (std::fabs(gtk_adjustment_get_value(level_adj) - state.level_db) > 0.05) {
@@ -654,41 +626,12 @@ void CrossfeedGuiApp::update_ui() {
         }
 
         // Tray indicator
-        if (indicator) {
-            if (state.output_state == "waiting" || state.output_state == "reconnecting") {
-                app_indicator_set_icon_full(indicator, "audio-volume-muted", "Crossfeed reconnecting output");
-            } else if (state.enabled) {
-                app_indicator_set_icon_full(indicator, "audio-headphones", "Crossfeed active");
-            } else {
-                app_indicator_set_icon_full(indicator, "audio-volume-muted", "Crossfeed bypassed");
-            }
-        }
-        if (tray_status_item) {
-            std::ostringstream t_stat;
-            t_stat << "Crossfeed: " << (state.enabled ? "Active (" : "Bypassed (")
-                   << std::fixed << std::setprecision(1) << state.level_db << " dB, "
-                   << std::setprecision(0) << state.freq_hz << " Hz, "
-                   << (state.advanced_effects ? "All Effects)" : "Pure Crossfeed)");
-            if (state.output_state == "waiting") t_stat.str("Crossfeed: Waiting for output");
-            else if (state.output_state == "reconnecting") t_stat.str("Crossfeed: Reconnecting output");
-            gtk_menu_item_set_label(GTK_MENU_ITEM(tray_status_item), t_stat.str().c_str());
-        }
-        if (tray_engine_item) {
-            gtk_menu_item_set_label(GTK_MENU_ITEM(tray_engine_item), "Stop Engine");
-        }
+        tray_.apply_running(state);
         if (voicing_classic_ && voicing_flat_) {
             const bool classic_active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(voicing_classic_));
             if (classic_active != state.legacy_voicing)
                 gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(
                     state.legacy_voicing ? voicing_classic_ : voicing_flat_), TRUE);
-        }
-        if (tray_toggle_item) {
-            gtk_widget_set_sensitive(tray_toggle_item, TRUE);
-            gtk_menu_item_set_label(GTK_MENU_ITEM(tray_toggle_item), state.enabled ? "Bypass Filter" : "Enable Filter");
-        }
-        if (tray_effects_item) {
-            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(tray_effects_item), state.advanced_effects);
-            gtk_widget_set_sensitive(tray_effects_item, state.enabled);
         }
     }
 
@@ -1090,38 +1033,6 @@ void CrossfeedGuiApp::on_restart_engine_clicked(GtkWidget* /*button*/, gpointer 
 void CrossfeedGuiApp::on_stop_engine_clicked(GtkWidget* /*button*/, gpointer user_data) {
     auto* app = static_cast<CrossfeedGuiApp*>(user_data);
     app->stop_engine();
-}
-
-void CrossfeedGuiApp::on_tray_show_window(GtkWidget* /*item*/, gpointer user_data) {
-    auto* app = static_cast<CrossfeedGuiApp*>(user_data);
-    if (app->window) {
-        gtk_widget_show_all(app->window);
-        gtk_window_present(GTK_WINDOW(app->window));
-        app->refresh_from_engine();
-    }
-}
-
-void CrossfeedGuiApp::on_tray_toggle(GtkWidget* /*item*/, gpointer user_data) {
-    auto* app = static_cast<CrossfeedGuiApp*>(user_data);
-    app->toggle_enabled();
-}
-
-void CrossfeedGuiApp::on_tray_toggle_effects(GtkCheckMenuItem* item, gpointer user_data) {
-    auto* app = static_cast<CrossfeedGuiApp*>(user_data);
-    if (app->suppress_events) return;
-    gboolean active = gtk_check_menu_item_get_active(item);
-    app->state.advanced_effects = active;
-    bool en = app->master_switch ? gtk_switch_get_active(GTK_SWITCH(app->master_switch)) : app->state.enabled;
-    app->apply_current_ui_params(en);
-}
-
-void CrossfeedGuiApp::on_tray_engine_action(GtkWidget* /*item*/, gpointer user_data) {
-    auto* app = static_cast<CrossfeedGuiApp*>(user_data);
-    if (app->state.running) {
-        app->stop_engine();
-    } else {
-        app->start_engine();
-    }
 }
 
 void CrossfeedGuiApp::on_app_quit(GtkWidget* /*item*/, gpointer user_data) {

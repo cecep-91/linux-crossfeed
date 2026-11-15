@@ -13,6 +13,7 @@
 #include "presets.hpp"
 #include "gui_response.hpp"
 #include "gui_bridge.hpp"
+#include "gui_tray.hpp"
 #include "user_presets.hpp"
 #include <gtk/gtk.h>
 #include <gdk/gdkkeysyms.h>
@@ -158,18 +159,12 @@ public:
     bool first_refresh_ = true;           // Main thread only.
     GtkWidget* stopped_start_button_ = nullptr;
 
-    // Tray Indicator
-    AppIndicator* indicator = nullptr;
-    GtkWidget* tray_menu = nullptr;
-    GtkWidget* tray_status_item = nullptr;
-    GtkWidget* tray_toggle_item = nullptr;
-    GtkWidget* tray_effects_item = nullptr;
-    GtkWidget* tray_engine_item = nullptr;
+    // Tray Indicator (owned by GuiTray; menus below are the window's own).
+    GuiTray tray_;
     GtkWidget* output_device_menu = nullptr;
     GtkWidget* apps_menu = nullptr;
     GtkWidget* autostart_check = nullptr;
     bool quit_keeps_engine = false;  // Set once when systemd owns the engine.
-    bool tray_notice_done_ = false;  // Main thread only; first-run tray hint.
     static bool systemd_available() {
         return system("systemctl --user is-system-running >/dev/null 2>&1") == 0;
     }
@@ -263,10 +258,6 @@ public:
     static void on_start_engine_clicked(GtkWidget* button, gpointer user_data);
     static void on_restart_engine_clicked(GtkWidget* button, gpointer user_data);
     static void on_stop_engine_clicked(GtkWidget* button, gpointer user_data);
-    static void on_tray_show_window(GtkWidget* item, gpointer user_data);
-    static void on_tray_toggle(GtkWidget* item, gpointer user_data);
-    static void on_tray_toggle_effects(GtkCheckMenuItem* item, gpointer user_data);
-    static void on_tray_engine_action(GtkWidget* item, gpointer user_data);
     static void on_app_quit(GtkWidget* item, gpointer user_data);
 
     struct UpdateCheckData {
@@ -283,7 +274,6 @@ public:
     // Pure helpers (unit-testable, no widget state).
     static std::string fallback_pill_text(uint32_t sample_rate);
     static std::string about_shortcuts_text();
-    void maybe_notify_tray();
 
     // ---- src/ui/window.cpp: window, header, menus, tray, controls --------
     void build_ui(GtkApplication* app_param = nullptr);
@@ -310,14 +300,11 @@ public:
     void populate_apps_menu();
     static gboolean on_window_delete(GtkWidget* widget, GdkEvent* event, gpointer data);
     static gboolean on_window_key_press(GtkWidget* widget, GdkEventKey* event, gpointer user_data);
-    void build_tray();
 
     // ---- src/ui/listening.cpp: A/B audition, meters, preferences ---------
     static float match_db_delta(float rms_a, float rms_b);
     static bool load_comparison_preference();
     static bool save_comparison_preference(bool visible);
-    static bool load_tray_notice_shown();
-    static bool save_tray_notice_shown(bool shown);
     static double gain_db(float gain);
     FilterParams current_sound() const;
     void show_listening_error(const std::string& error);

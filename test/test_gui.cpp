@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
     crossfeed::CrossfeedGuiApp app(true);
     app.build_ui();
     settle();
-    assert(app.state.running && app.preview_mode && !app.indicator);
+    assert(app.state.running && app.preview_mode && !app.tray_.indicator());
     assert(!app.poll_timeout_id);
     assert(std::string(gtk_stack_get_visible_child_name(GTK_STACK(app.tuning_stack))) == "tune");
     const auto initial_sound = app.current_sound();

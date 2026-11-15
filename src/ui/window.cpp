@@ -493,75 +493,6 @@ gboolean CrossfeedGuiApp::on_window_key_press(GtkWidget* /*widget*/, GdkEventKey
     return GDK_EVENT_PROPAGATE;
 }
 
-void CrossfeedGuiApp::build_tray() {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    indicator = app_indicator_new("pipewire-crossfeed", "audio-headphones", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
-#pragma GCC diagnostic pop
-    app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(indicator, "Crossfeed");
-
-    tray_menu = gtk_menu_new();
-
-    tray_status_item = gtk_menu_item_new_with_label("Crossfeed: Initializing...");
-    gtk_widget_set_sensitive(tray_status_item, FALSE);
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), tray_status_item);
-
-    GtkWidget* sep1 = gtk_separator_menu_item_new();
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), sep1);
-
-    GtkWidget* item_show = gtk_menu_item_new_with_label("Show Window");
-    g_signal_connect(item_show, "activate", G_CALLBACK(on_tray_show_window), this);
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), item_show);
-
-    tray_toggle_item = gtk_menu_item_new_with_label("Toggle Bypass");
-    g_signal_connect(tray_toggle_item, "activate", G_CALLBACK(on_tray_toggle), this);
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), tray_toggle_item);
-
-    tray_effects_item = gtk_check_menu_item_new_with_label("All Spatial Effects");
-    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(tray_effects_item), TRUE);
-    g_signal_connect(tray_effects_item, "toggled", G_CALLBACK(on_tray_toggle_effects), this);
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), tray_effects_item);
-
-    // Presets submenu
-    GtkWidget* item_presets = gtk_menu_item_new_with_label("Presets");
-    GtkWidget* presets_menu = gtk_menu_new();
-    gtk_menu_item_set_submenu(GTK_MENU_ITEM(item_presets), presets_menu);
-
-    for (const auto& preset : g_presets) {
-        std::ostringstream ss;
-        ss << preset.name << " (" << std::fixed << std::setprecision(0) << preset.freq_hz << " Hz, "
-           << std::setprecision(1) << preset.level_db << " dB, "
-           << std::setprecision(0) << preset.delay_us << " µs)";
-        GtkWidget* it = gtk_menu_item_new_with_label(ss.str().c_str());
-        g_signal_connect(it, "activate", G_CALLBACK(on_preset_button_clicked), const_cast<CrossfeedPreset*>(&preset));
-        gtk_menu_shell_append(GTK_MENU_SHELL(presets_menu), it);
-    }
-
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), item_presets);
-
-    GtkWidget* item_updates = gtk_menu_item_new_with_label("Check for Updates...");
-    g_signal_connect(item_updates, "activate", G_CALLBACK(on_check_updates_clicked), this);
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), item_updates);
-
-    GtkWidget* sep2 = gtk_separator_menu_item_new();
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), sep2);
-
-    tray_engine_item = gtk_menu_item_new_with_label("Stop Engine");
-    g_signal_connect(tray_engine_item, "activate", G_CALLBACK(on_tray_engine_action), this);
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), tray_engine_item);
-
-    GtkWidget* sep3 = gtk_separator_menu_item_new();
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), sep3);
-
-    GtkWidget* item_quit = gtk_menu_item_new_with_label("Quit Crossfeed");
-    g_signal_connect(item_quit, "activate", G_CALLBACK(on_app_quit), this);
-    gtk_menu_shell_append(GTK_MENU_SHELL(tray_menu), item_quit);
-
-    gtk_widget_show_all(tray_menu);
-    app_indicator_set_menu(indicator, GTK_MENU(tray_menu));
-}
-
 GtkWidget* CrossfeedGuiApp::add_studio_tile(const char* title, const char* description, const char* unit,
                                             double initial, double lower, double upper, double step, int digits,
                                             GtkAdjustment*& adj, GtkWidget*& scale, GtkWidget*& spin, bool hero) {
@@ -1187,7 +1118,7 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     gtk_stack_add_named(GTK_STACK(main_stack), stopped_box, "stopped");
 
     // Build Tray Icon and Menu
-    if (!preview_mode) build_tray();
+    if (!preview_mode) tray_.build();
 
     // Ensure all constructed child widgets in window hierarchy are visible
     gtk_widget_show_all(window);

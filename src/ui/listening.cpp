@@ -32,25 +32,6 @@ bool CrossfeedGuiApp::save_comparison_preference(bool visible) {
     return saved;
 }
 
-bool CrossfeedGuiApp::load_tray_notice_shown() {
-    GKeyFile* file = g_key_file_new();
-    g_key_file_load_from_file(file, (Config::get_config_dir() + "/gui.ini").c_str(), G_KEY_FILE_NONE, nullptr);
-    const bool shown = g_key_file_get_boolean(file, "Interface", "tray_notice_shown", nullptr);
-    g_key_file_unref(file);
-    return shown;
-}
-
-bool CrossfeedGuiApp::save_tray_notice_shown(bool shown) {
-    if (g_mkdir_with_parents(Config::get_config_dir().c_str(), 0700) != 0) return false;
-    const std::string path = Config::get_config_dir() + "/gui.ini";
-    GKeyFile* file = g_key_file_new();
-    g_key_file_load_from_file(file, path.c_str(), G_KEY_FILE_NONE, nullptr);
-    g_key_file_set_boolean(file, "Interface", "tray_notice_shown", shown);
-    const bool saved = g_key_file_save_to_file(file, path.c_str(), nullptr);
-    g_key_file_unref(file);
-    return saved;
-}
-
 double CrossfeedGuiApp::gain_db(float gain) { return 20 * std::log10(std::max(1e-6f, gain)); }
 
 FilterParams CrossfeedGuiApp::current_sound() const {
