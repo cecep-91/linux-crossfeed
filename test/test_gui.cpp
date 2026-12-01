@@ -10,10 +10,13 @@
 #include <thread>
 
 static void settle() {
-    for (int i = 0; i < 20; ++i) {
+    if (GdkDisplay* dpy = gdk_display_get_default()) gdk_display_sync(dpy);
+    for (int i = 0; i < 25; ++i) {
         while (gtk_events_pending()) gtk_main_iteration();
         g_usleep(10000);
     }
+    if (GdkDisplay* dpy = gdk_display_get_default()) gdk_display_sync(dpy);
+    while (gtk_events_pending()) gtk_main_iteration();
 }
 
 static void screenshot(crossfeed::CrossfeedGuiApp& app, const std::string& path) {
@@ -39,7 +42,7 @@ int main(int argc, char** argv) {
     assert(!app.poll_timeout_id);
     assert(std::string(gtk_stack_get_visible_child_name(GTK_STACK(app.tuning_stack))) == "tune");
     const auto initial_sound = app.current_sound();
-    for (const char* page : {"spatial", "presets", "saved", "tune"}) {
+    for (const char* page : {"presets", "saved", "tune"}) {
         gtk_stack_set_visible_child_name(GTK_STACK(app.tuning_stack), page);
         settle();
         assert(crossfeed::CrossfeedDSP::same_sound(initial_sound, app.current_sound()));
@@ -51,6 +54,7 @@ int main(int argc, char** argv) {
     crossfeed::CrossfeedGuiApp::on_preset_enter(candidate, nullptr, &app);
     assert(app.response_graph.has_ghost);
     assert(app.response_graph.ghost_params.level_db == crossfeed::g_presets[1].level_db);
+    assert(app.response_graph.ghost_params.delay_us == crossfeed::g_presets[1].delay_us);
     assert(crossfeed::CrossfeedDSP::same_sound(initial_sound, app.current_sound()));
     screenshot(app, destination + "/preset-shelf.png");
     crossfeed::CrossfeedGuiApp::on_preset_leave(candidate, nullptr, &app);
@@ -59,12 +63,6 @@ int main(int argc, char** argv) {
     assert(app.response_graph.has_ghost);
     crossfeed::CrossfeedGuiApp::on_preset_blur(candidate, nullptr, &app);
     assert(!app.response_graph.has_ghost);
-    gtk_switch_set_active(GTK_SWITCH(app.effects_switch), FALSE);
-    crossfeed::CrossfeedGuiApp::on_preset_enter(candidate, nullptr, &app);
-    assert(app.response_graph.ghost_params.advanced_effects); // Applying a factory preset selects spatial mode.
-    assert(!app.state.advanced_effects);
-    crossfeed::CrossfeedGuiApp::on_preset_leave(candidate, nullptr, &app);
-    gtk_switch_set_active(GTK_SWITCH(app.effects_switch), TRUE);
     gtk_stack_set_visible_child_name(GTK_STACK(app.tuning_stack), "tune");
     settle();
     // Dragging the chart marker updates the actual crossover control and clamps
@@ -112,16 +110,14 @@ int main(int argc, char** argv) {
     assert(app.state.enabled && gtk_switch_get_active(GTK_SWITCH(app.master_switch)));
     assert(!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app.comparison_buttons[0])));
     assert(app.response_graph.points[100].mono != app.response_graph.points[100].side);
-    const double advanced_dc = crossfeed::response_at(app.response_graph.params, 0).mono_db();
-    gtk_switch_set_active(GTK_SWITCH(app.effects_switch), FALSE);
-    assert(!app.state.advanced_effects && !app.response_graph.params.advanced_effects);
-    assert(!gtk_widget_get_sensitive(app.advanced_controls_box));
-    assert(crossfeed::response_at(app.response_graph.params, 0).mono_db() > advanced_dc + 1);
-    gtk_switch_set_active(GTK_SWITCH(app.effects_switch), TRUE);
-    assert(app.state.advanced_effects && app.response_graph.params.advanced_effects);
+    // Delay = 0 yields strictly flat 0 dB mono; adding extra delay shifts mono summation.
+    assert(std::abs(crossfeed::response_at(app.response_graph.params, 200).mono_db() - app.state.preamp_db) < 0.01);
+    gtk_adjustment_set_value(app.delay_adj, 280);
+    assert(app.state.delay_us == 280.0f && app.response_graph.params.delay_us == 280.0f);
+    gtk_adjustment_set_value(app.delay_adj, 0);
     gtk_switch_set_active(GTK_SWITCH(app.master_switch), FALSE);
     assert(!app.state.enabled);
-    for (const auto& p : app.response_graph.points) assert(std::abs(p.mono - app.state.center_trim_db) < .001 && std::abs(p.side - app.state.center_trim_db) < .001);
+    for (const auto& p : app.response_graph.points) assert(std::abs(p.mono - app.state.preamp_db) < .001 && std::abs(p.side - app.state.preamp_db) < .001);
     assert(gtk_widget_get_sensitive(app.controls_box));
     gtk_switch_set_active(GTK_SWITCH(app.master_switch), TRUE);
     // User click interactions emit state-set; verify active and state stay synchronized.
@@ -130,10 +126,6 @@ int main(int argc, char** argv) {
     assert(switch_handled && !app.state.enabled && !gtk_switch_get_active(GTK_SWITCH(app.master_switch)) && !gtk_switch_get_state(GTK_SWITCH(app.master_switch)));
     g_signal_emit_by_name(app.master_switch, "state-set", TRUE, &switch_handled);
     assert(switch_handled && app.state.enabled && gtk_switch_get_active(GTK_SWITCH(app.master_switch)) && gtk_switch_get_state(GTK_SWITCH(app.master_switch)));
-    g_signal_emit_by_name(app.effects_switch, "state-set", FALSE, &switch_handled);
-    assert(switch_handled && !app.state.advanced_effects && !gtk_switch_get_active(GTK_SWITCH(app.effects_switch)) && !gtk_switch_get_state(GTK_SWITCH(app.effects_switch)));
-    g_signal_emit_by_name(app.effects_switch, "state-set", TRUE, &switch_handled);
-    assert(switch_handled && app.state.advanced_effects && gtk_switch_get_active(GTK_SWITCH(app.effects_switch)) && gtk_switch_get_state(GTK_SWITCH(app.effects_switch)));
     gtk_adjustment_set_value(app.level_adj, -20);
     assert(app.response_graph.params.level_db == -20);
     crossfeed::CrossfeedGuiApp::on_preset_button_clicked(nullptr, const_cast<crossfeed::CrossfeedPreset*>(&crossfeed::g_presets[0]));
@@ -176,33 +168,32 @@ int main(int argc, char** argv) {
     gtk_button_clicked(GTK_BUTTON(app.store_buttons[1]));
     gtk_button_clicked(GTK_BUTTON(app.comparison_buttons[2]));
     assert(app.state.level_db == -9.5f);
-    assert(app.response_graph.has_ghost);
+    assert(app.response_graph.has_ghost && app.response_graph.ghost_label == "Slot B");
     assert(app.response_graph.points[50].phase_deg != 0.0);
     gtk_button_clicked(GTK_BUTTON(app.comparison_buttons[3]));
     assert(app.state.level_db == -20);
-    assert(app.response_graph.has_ghost);
+    assert(app.response_graph.has_ghost && app.response_graph.ghost_label == "Slot A");
     assert(app.listening_command("AB DRY") && !app.state.enabled);
     assert(!app.response_graph.has_ghost);
     gtk_adjustment_set_value(app.preamp_adj, -6);
     assert(app.state.preamp_db == -6);
-    for (const auto& point : app.response_graph.points) assert(std::abs(point.mono - (app.state.center_trim_db - 6)) < .001);
-    auto custom = app.current_sound(); custom.preamp_db = -3; custom.level_db = -14;
+    for (const auto& point : app.response_graph.points) assert(std::abs(point.mono + 6) < .001);
+    auto custom = app.current_sound(); custom.preamp_db = -3; custom.level_db = -14; custom.limiter = true;
     assert(app.save_library({{"My listening preset", custom}}));
     assert(gtk_widget_get_sensitive(app.library_load_button));
     gtk_button_clicked(GTK_BUTTON(app.library_load_button));
-    assert(app.state.enabled && app.state.level_db == -14 && app.state.preamp_db == -3);
+    assert(app.state.enabled && app.state.level_db == -14 && app.state.preamp_db == -3 && app.state.limiter);
     gtk_adjustment_set_value(app.preamp_adj, 6);
     assert(app.response_graph.upper_db >= 6);
     gtk_adjustment_set_value(app.preamp_adj, 0);
     crossfeed::CrossfeedGuiApp::on_preset_button_clicked(nullptr, const_cast<crossfeed::CrossfeedPreset*>(&crossfeed::g_presets[0]));
-    // The graph and copy track the same active trim without calibration.
+    // The graph tracks shared preamp on both enabled and bypassed curves.
     gtk_button_clicked(GTK_BUTTON(app.comparison_buttons[0]));
-    gtk_adjustment_set_value(app.trim_adj, -2);
+    gtk_adjustment_set_value(app.preamp_adj, -2);
     for (const auto& point : app.response_graph.points) assert(std::abs(point.mono + 2) < .001);
-    assert(std::string(gtk_label_get_text(GTK_LABEL(app.trim_label))).find("-2.0 dB on both") != std::string::npos);
-    gtk_adjustment_set_value(app.trim_adj, -4);
+    gtk_adjustment_set_value(app.preamp_adj, -4);
     for (const auto& point : app.response_graph.points) assert(std::abs(point.mono + 4) < .001);
-    gtk_switch_set_active(GTK_SWITCH(app.effects_switch), FALSE);
+    gtk_adjustment_set_value(app.preamp_adj, 0);
     for (const auto& point : app.response_graph.points) assert(std::abs(point.mono) < .001);
     crossfeed::CrossfeedGuiApp::on_preset_button_clicked(nullptr, const_cast<crossfeed::CrossfeedPreset*>(&crossfeed::g_presets[0]));
     app.preview_mode = false;
@@ -211,10 +202,7 @@ int main(int argc, char** argv) {
     assert(gtk_widget_get_visible(app.clip_notice));
     assert(gtk_widget_get_sensitive(app.comparison_buttons[0]));
     assert(!gtk_expander_get_expanded(GTK_EXPANDER(app.volume_expander)));
-    app.state.comparison_available = false;
-    app.update_ui();
-    assert(!gtk_widget_get_sensitive(app.store_buttons[0]));
-    app.state.comparison_available = true;
+    assert(gtk_widget_get_sensitive(app.store_buttons[0]));
     app.state.listening = {};
     app.preview_mode = true;
     app.update_ui();
@@ -242,14 +230,11 @@ int main(int argc, char** argv) {
     // Capture the desktop theme selected by GTK_THEME; external test invocations
     // cover Adwaita light/dark, HighContrast and Breeze without changing settings.
     screenshot(app, destination + "/desktop.png");
-    gtk_stack_set_visible_child_name(GTK_STACK(app.tuning_stack), "spatial");
-    screenshot(app, destination + "/spatial.png");
     gtk_stack_set_visible_child_name(GTK_STACK(app.tuning_stack), "saved");
     screenshot(app, destination + "/saved.png");
     gtk_stack_set_visible_child_name(GTK_STACK(app.tuning_stack), "tune");
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app.comparison_menu_item), TRUE);
     gtk_button_clicked(GTK_BUTTON(app.comparison_buttons[0]));
-    gtk_adjustment_set_value(app.trim_adj, -2);
     settle();
     auto* vertical = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(app.scrolled_window));
     int x = 0, y = 0;
@@ -268,7 +253,7 @@ int main(int argc, char** argv) {
     assert(gtk_widget_get_allocated_width(app.main_stack) <= 540);
     auto* scroll = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(app.scrolled_window));
     assert(gtk_adjustment_get_upper(scroll) <= gtk_adjustment_get_page_size(scroll) + 1);
-    for (const char* page : {"presets", "saved", "spatial", "tune"}) {
+    for (const char* page : {"presets", "saved", "tune"}) {
         gtk_stack_set_visible_child_name(GTK_STACK(app.tuning_stack), page);
         settle();
         assert(gtk_widget_get_allocated_width(app.main_stack) <= 540);
@@ -283,13 +268,15 @@ int main(int argc, char** argv) {
     assert(gtk_widget_translate_coordinates(app.listening_card, app.controls_box, 0, 0, &x, &y));
     gtk_adjustment_set_value(vertical, y);
     screenshot(app, destination + "/comparison-options.png");
-    gtk_stack_set_visible_child_name(GTK_STACK(app.tuning_stack), "spatial");
-    settle();
-    assert(gtk_widget_translate_coordinates(app.advanced_controls_box, app.controls_box, 0, 0, &x, &y));
-    gtk_adjustment_set_value(vertical, y);
-    settle();
-    screenshot(app, destination + "/expanded.png");
-    assert(gtk_widget_get_visible(app.advanced_controls_box));
+    assert(app.update_banner_ && !gtk_widget_get_visible(app.update_banner_));
+    assert(crossfeed::CrossfeedGuiApp::safe_release_url("https://github.com/cecep-91/linux-crossfeed/releases/tag/v2.9.0") ==
+           "https://github.com/cecep-91/linux-crossfeed/releases/tag/v2.9.0");
+    for (const char* bad_url : {"", "file:///etc/passwd", "http://github.com/cecep-91/linux-crossfeed",
+                                "https://evil.com/phish", "https://github.com/cecep-91/linux-crossfeed/x y"}) {
+        assert(crossfeed::CrossfeedGuiApp::safe_release_url(bad_url) ==
+               "https://github.com/cecep-91/linux-crossfeed/releases");
+    }
+    assert(!gtk_widget_get_visible(app.update_banner_));
     app.stop_engine();
     assert(std::string(gtk_stack_get_visible_child_name(GTK_STACK(app.main_stack))) == "stopped");
     app.start_engine();
@@ -458,7 +445,10 @@ int main(int argc, char** argv) {
         Meter::update_channel(ch, 0.5f, 1000);   // -6.02 dB latched as the hold.
         assert(std::abs(ch.peak_db - -6.0206f) < 0.01f);
         assert(ch.hold_db == ch.peak_db);
-        Meter::update_channel(ch, 0.001f, 2000); // One second later: 24 dB decay.
+        // Multi-tick linear decay: 500 ms + 500 ms = 24 dB total (must NOT quadratically accelerate).
+        Meter::update_channel(ch, 0.001f, 1500);
+        assert(std::abs(ch.hold_db - -18.0206f) < 0.05f);
+        Meter::update_channel(ch, 0.001f, 2000);
         assert(std::abs(ch.hold_db - -30.0206f) < 0.05f);
         Meter::update_channel(ch, 0.0f, 100000); // Long silence: floor.
         assert(ch.hold_db == Meter::FLOOR_DB);
@@ -486,28 +476,8 @@ int main(int argc, char** argv) {
         assert(std::abs(meter_app.input_meter.left.peak_db - -3.098f) < 0.01f);
         assert(std::abs(meter_app.input_meter.right.peak_db - -9.118f) < 0.01f);
         settle();
-        // Loudness-match math: pure delta helper.
-        assert(std::abs(crossfeed::CrossfeedGuiApp::match_db_delta(0.5f, 0.5f)) < 1e-6);
-        assert(std::abs(crossfeed::CrossfeedGuiApp::match_db_delta(0.5f, 1.0f) - 6.0206f) < 0.01f);
-        assert(crossfeed::CrossfeedGuiApp::match_db_delta(0.0f, 1.0f) == 0.0f);  // No signal.
-        assert(crossfeed::CrossfeedGuiApp::match_db_delta(0.5f, 0.0f) == 0.0f);
-        // State machine end-to-end with fed meter values.
-        assert(meter_app.match_button && meter_app.match_status);
-        meter_app.match_begin(0);
-        assert(meter_app.match_phase == 1);
-        for (int i = 0; i < 10; ++i) meter_app.match_feed(0.5f);
-        assert(meter_app.match_phase == 2);  // Phase 1 collected; slot recall issued.
-        for (int i = 0; i < 9; ++i) meter_app.match_feed(0.25f);
-        assert(meter_app.match_phase == 2);  // Not yet 10 polls.
-        const float preamp_before = meter_app.state.preamp_db;
-        meter_app.match_feed(0.25f);         // Completes: slot is 6 dB quieter.
-        assert(meter_app.match_phase == 0);
-        assert(std::abs(meter_app.state.preamp_db - (preamp_before - 6.0206f)) < 0.01f);
-        assert(gtk_widget_get_sensitive(meter_app.match_button));
-        const char* match_text = gtk_label_get_text(GTK_LABEL(meter_app.match_status));
-        assert(match_text && std::string(match_text).find("Matched") != std::string::npos);
         gtk_widget_destroy(meter_app.window);
         meter_app.window = nullptr;
     }
-    std::cout << "PASS: GTK workspace navigation, visual-only preset previews, graph dragging, effects/bypass, presets, rate bounds, compact layout, stopped view, and joined update workers.\n";
+    std::cout << "PASS: GTK workspace navigation, visual-only preset previews, graph dragging, delay/bypass, presets, rate bounds, compact layout, stopped view, meters, and joined update workers.\n";
 }

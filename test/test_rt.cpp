@@ -54,7 +54,7 @@ int main() {
     for (int block = 0; block < 900; ++block) {
         if (block % 50 == 0) dsp.recall_slot((block / 50) % 2);
         if (block % 50 == 25) dsp.set_enabled(false);
-        if (block % 30 == 0) dsp.set_center_trim_db(-float(block % 6));
+        if (block % 30 == 0) dsp.set_preamp_db(-float(block % 6));
         for (unsigned i = 0; i < 256; ++i)
             input[2*i] = input[2*i+1] = .2f * std::sin(6.283185307179586 * 410 * (block*256+i) / 48000);
         in_audio = true;

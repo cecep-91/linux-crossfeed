@@ -6,8 +6,69 @@
 #include "gui.hpp"
 #include "gui_app.hpp"
 #include <cmath>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 namespace crossfeed {
+
+namespace {
+
+int spawn_self_sync(const std::vector<const char*>& args, bool silence_output = true) {
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (silence_output) {
+            const int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd >= 0) {
+                dup2(null_fd, STDOUT_FILENO);
+                dup2(null_fd, STDERR_FILENO);
+                close(null_fd);
+            }
+        }
+        execv(args[0], const_cast<char* const*>(args.data()));
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+std::string capture_self_output(const std::vector<const char*>& args) {
+    int fds[2];
+    if (pipe(fds) != 0) return {};
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return {};
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[1]);
+        const int null_fd = open("/dev/null", O_WRONLY);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDERR_FILENO);
+            close(null_fd);
+        }
+        execv(args[0], const_cast<char* const*>(args.data()));
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        out.append(buf, static_cast<size_t>(n));
+    }
+    close(fds[0]);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    return out;
+}
+
+} // namespace
 
 CrossfeedGuiApp* CrossfeedGuiApp::instance = nullptr;
 
@@ -25,8 +86,7 @@ CrossfeedGuiApp::CrossfeedGuiApp(bool preview) : tray_(*this), preview_mode(prev
         const auto& p = g_presets[0];
         state.running = true;
         state.level_db = p.level_db; state.freq_hz = p.freq_hz;
-        state.delay_us = p.delay_us; state.phase_apf_hz = p.phase_apf_hz;
-        state.center_trim_db = p.center_trim_db; state.shadow_hz = p.shadow_hz;
+        state.delay_us = p.delay_us;
         state.target = "Preview output";
     }
     if (!preview) {
@@ -87,15 +147,9 @@ void CrossfeedGuiApp::parse_engine_state(const std::string& resp, GuiEngineState
     out_state.level_db = static_cast<float>(doc.numeric("level_db", out_state.level_db));
     out_state.freq_hz = static_cast<float>(doc.numeric("freq_hz", out_state.freq_hz));
     out_state.delay_us = static_cast<float>(doc.numeric("delay_us", out_state.delay_us));
-    out_state.phase_apf_hz = static_cast<float>(doc.numeric("phase_apf_hz", out_state.phase_apf_hz));
-    out_state.center_trim_db = static_cast<float>(doc.numeric("center_trim_db", out_state.center_trim_db));
-    out_state.shadow_hz = static_cast<float>(doc.numeric("shadow_hz", out_state.shadow_hz));
-    out_state.advanced_effects = doc.flag("advanced_effects", out_state.advanced_effects);
     out_state.limiter = doc.flag("limiter", out_state.limiter);
-    out_state.legacy_voicing = doc.flag("legacy_voicing", out_state.legacy_voicing);
     out_state.passthrough = doc.flag("passthrough", false);
     out_state.preamp_db = static_cast<float>(doc.numeric("preamp_db", 0));
-    out_state.comparison_available = doc.flag("bypass_follows_trim", false);
     out_state.slots[0] = doc.flag("slot_a", false);
     out_state.slots[1] = doc.flag("slot_b", false);
     out_state.slot_active[0] = doc.flag("slot_a_active", false);
@@ -106,10 +160,7 @@ void CrossfeedGuiApp::parse_engine_state(const std::string& resp, GuiEngineState
         slot.level_db = static_cast<float>(doc.numeric(base + "_level_db", slot.level_db));
         slot.freq_hz = static_cast<float>(doc.numeric(base + "_freq_hz", slot.freq_hz));
         slot.delay_us = static_cast<float>(doc.numeric(base + "_delay_us", slot.delay_us));
-        slot.phase_apf_hz = static_cast<float>(doc.numeric(base + "_phase_apf_hz", slot.phase_apf_hz));
-        slot.center_trim_db = static_cast<float>(doc.numeric(base + "_center_trim_db", slot.center_trim_db));
-        slot.shadow_hz = static_cast<float>(doc.numeric(base + "_shadow_hz", slot.shadow_hz));
-        slot.advanced_effects = doc.flag(base + "_advanced", false);
+        slot.limiter = doc.flag(base + "_limiter", false);
         slot.enabled = true;
     };
     if (out_state.slots[0]) load_slot(0, "slot_a");
@@ -175,22 +226,24 @@ std::string CrossfeedGuiApp::format_friendly_sink_name(const std::string& raw) {
     return s;
 }
 
-void CrossfeedGuiApp::on_upgrade_restart_response(GtkDialog* dlg, gint, gpointer) {
-    gtk_widget_destroy(GTK_WIDGET(dlg));
-    std::string exe = get_self_executable_path();
-    // Stop the engine cleanly BEFORE exec'ing over the GUI: the updater
-    // replaced the binary, and a live engine would still run the old
-    // image (or an unlinked one). Abort the restart if it won't stop.
-    std::string resp;
-    if (IpcClient::send_command(Config::get_socket_path(), "STOP", resp)) {
-        bool stopped = false;
-        for (int i = 0; i < 20 && !stopped; ++i) {
-            usleep(100000);
-            std::string probe;
-            stopped = !IpcClient::send_command(Config::get_socket_path(), "PING", probe);
+void CrossfeedGuiApp::restart_after_upgrade() {
+    if (preview_mode) return;
+    bridge_post([] {
+        std::string resp;
+        if (IpcClient::send_command(Config::get_socket_path(), "STOP", resp)) {
+            bool stopped = false;
+            for (int i = 0; i < 20 && !stopped; ++i) {
+                usleep(100000);
+                std::string probe;
+                stopped = !IpcClient::send_command(Config::get_socket_path(), "PING", probe);
+            }
+            if (!stopped) return std::string("running");
         }
-        if (!stopped) {
-            GtkWidget* warn = gtk_message_dialog_new(nullptr, GTK_DIALOG_MODAL,
+        return std::string("ok");
+    }, [this](const std::string& status) {
+        if (status == "running") {
+            GtkWidget* warn = gtk_message_dialog_new(
+                window ? GTK_WINDOW(window) : nullptr, GTK_DIALOG_MODAL,
                 GTK_MESSAGE_WARNING, GTK_BUTTONS_OK, "Engine Still Running");
             gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(warn),
                 "The upgraded engine could not be stopped cleanly. The restart was "
@@ -200,10 +253,21 @@ void CrossfeedGuiApp::on_upgrade_restart_response(GtkDialog* dlg, gint, gpointer
             gtk_widget_show_all(warn);
             return;
         }
+        std::string exe = get_self_executable_path();
+        char* const argv[] = { strdup(exe.c_str()), strdup("gui"), nullptr };
+        execv(exe.c_str(), argv);
+        _exit(0);
+    });
+}
+
+std::string CrossfeedGuiApp::safe_release_url(const std::string& candidate) {
+    static constexpr const char* kPrefix = "https://github.com/cecep-91/linux-crossfeed/";
+    static constexpr const char* kFallback = "https://github.com/cecep-91/linux-crossfeed/releases";
+    if (candidate.rfind(kPrefix, 0) != 0) return kFallback;
+    for (unsigned char c : candidate) {
+        if (std::isspace(c) || std::iscntrl(c)) return kFallback;
     }
-    char* const argv[] = { strdup(exe.c_str()), strdup("gui"), nullptr };
-    execv(exe.c_str(), argv);
-    _exit(0);
+    return candidate;
 }
 
 void CrossfeedGuiApp::start_engine() {
@@ -221,9 +285,8 @@ void CrossfeedGuiApp::start_engine() {
                     usleep(150000);
                 }
             }
-            // Fallback to standalone daemon start if systemd fails
             const std::string exe = get_self_executable_path();
-            system(("\"" + exe + "\" start").c_str());
+            spawn_self_sync({exe.c_str(), "start", nullptr});
             for (int i = 0; i < 20; ++i) {
                 std::string resp;
                 if (IpcClient::send_command(Config::get_socket_path(), "PING", resp) && resp == "PONG")
@@ -239,8 +302,7 @@ void CrossfeedGuiApp::start_engine() {
     }
     bridge_post([] {
         const std::string exe = get_self_executable_path();
-        int res = system(("\"" + exe + "\" start").c_str());
-        (void)res;
+        spawn_self_sync({exe.c_str(), "start", nullptr});
         for (int i = 0; i < 20; ++i) {
             std::string resp;
             if (IpcClient::send_command(Config::get_socket_path(), "PING", resp) && resp == "PONG")
@@ -258,7 +320,7 @@ void CrossfeedGuiApp::stop_engine(bool wait_for_exit) {
     if (preview_mode) { state.running = false; update_ui(); return; }
     set_engine_action_pending(true);
     if (service_installed()) {
-        quit_keeps_engine = true;  // Stopping here is explicit user intent.
+        quit_keeps_engine = true;
         bridge_post([] {
             int res = system("systemctl --user stop crossfeed.service 2>/dev/null");
             if (res != 0) {
@@ -300,8 +362,7 @@ void CrossfeedGuiApp::restart_engine() {
             usleep(100000);
         }
         const std::string exe = get_self_executable_path();
-        int res = system(("\"" + exe + "\" start").c_str());
-        (void)res;
+        spawn_self_sync({exe.c_str(), "start", nullptr});
         return std::string("restarted");
     }, [this](const std::string&) {
         set_engine_action_pending(false);
@@ -315,12 +376,9 @@ void CrossfeedGuiApp::send_current_params_to_engine() {
     float lvl = static_cast<float>(gtk_adjustment_get_value(level_adj));
     float frq = static_cast<float>(gtk_adjustment_get_value(freq_adj));
     float del = delay_adj ? static_cast<float>(gtk_adjustment_get_value(delay_adj)) : state.delay_us;
-    float phs = phase_adj ? static_cast<float>(gtk_adjustment_get_value(phase_adj)) : state.phase_apf_hz;
-    float trm = trim_adj ? static_cast<float>(gtk_adjustment_get_value(trim_adj)) : state.center_trim_db;
-    float shd = shadow_adj ? static_cast<float>(gtk_adjustment_get_value(shadow_adj)) : state.shadow_hz;
-    bool adv = effects_switch ? gtk_switch_get_active(GTK_SWITCH(effects_switch)) : state.advanced_effects;
 
     std::ostringstream ss;
+    ss.imbue(std::locale::classic());
     ss << std::fixed << std::setprecision(1);
     ss << "SET enabled=" << (en ? "1" : "0")
        << " level=" << lvl
@@ -328,28 +386,19 @@ void CrossfeedGuiApp::send_current_params_to_engine() {
        << " freq=" << frq
        << std::setprecision(1)
        << " delay=" << del
-       << std::setprecision(0)
-       << " phase=" << phs
-       << std::setprecision(1)
-       << " trim=" << trm
-       << std::setprecision(0)
-       << " shadow=" << shd
-       << " advanced=" << (adv ? "1" : "0")
-       << " legacy=" << (state.legacy_voicing ? "1" : "0")
+       << " limiter=" << (state.limiter ? "1" : "0")
        << std::setprecision(2) << " preamp=" << state.preamp_db;
     const std::string command = ss.str();
-    if (!preview_mode) {
-        bridge_post([command] {
-            std::string resp;
-            IpcClient::send_command(Config::get_socket_path(), command, resp);
-            return resp;
-        }, [this](const std::string& resp) {
-            if (!resp.empty()) {
-                parse_engine_state(resp, state);
-            }
-            update_ui();
-        });
-    }
+    bridge_post([command] {
+        std::string resp;
+        IpcClient::send_command(Config::get_socket_path(), command, resp);
+        return resp;
+    }, [this](const std::string& resp) {
+        if (!resp.empty()) {
+            parse_engine_state(resp, state);
+        }
+        update_ui();
+    });
 }
 
 gboolean CrossfeedGuiApp::on_slider_debounce_timeout(gpointer user_data) {
@@ -360,11 +409,7 @@ gboolean CrossfeedGuiApp::on_slider_debounce_timeout(gpointer user_data) {
 }
 
 void CrossfeedGuiApp::update_preset_and_subtitle() {
-    const auto* active_p = detect_active_preset(
-        state.level_db, state.freq_hz, state.delay_us,
-        state.phase_apf_hz, state.center_trim_db, state.shadow_hz,
-        state.advanced_effects
-    );
+    const auto* active_p = detect_active_preset(state.level_db, state.freq_hz, state.delay_us);
 
     for (auto& item : preset_buttons) {
         if (active_p && item.first == active_p) {
@@ -377,10 +422,8 @@ void CrossfeedGuiApp::update_preset_and_subtitle() {
     if (preset_desc_label) {
         if (active_p) {
             gtk_label_set_text(GTK_LABEL(preset_desc_label), active_p->description);
-        } else if (!state.advanced_effects) {
-            gtk_label_set_text(GTK_LABEL(preset_desc_label), "Direct shelf and low-pass crossfeed. Spatial effects are off.");
         } else {
-            gtk_label_set_text(GTK_LABEL(preset_desc_label), "Custom acoustic parameters");
+            gtk_label_set_text(GTK_LABEL(preset_desc_label), "Custom complementary crossfeed curve");
         }
     }
 
@@ -389,6 +432,7 @@ void CrossfeedGuiApp::update_preset_and_subtitle() {
     }
 
     std::ostringstream sub;
+    sub.imbue(std::locale::classic());
     sub << std::fixed << std::setprecision(1);
     if (state.enabled) {
         std::string preset_badge = active_p ? std::string(active_p->name) : "Custom";
@@ -409,9 +453,7 @@ void CrossfeedGuiApp::update_preset_and_subtitle() {
     gtk_header_bar_set_subtitle(GTK_HEADER_BAR(header_bar), preview_mode ? "Preview · audio is disconnected" : sub.str().c_str());
 }
 
-void CrossfeedGuiApp::apply_params(bool enabled, float level_db, float freq_hz,
-                                   float delay_us, float phase_apf_hz, float center_trim_db,
-                                   float shadow_hz, bool advanced_effects) {
+void CrossfeedGuiApp::apply_params(bool enabled, float level_db, float freq_hz, float delay_us) {
     if (slider_ipc_timeout_id != 0) {
         g_source_remove(slider_ipc_timeout_id);
         slider_ipc_timeout_id = 0;
@@ -421,12 +463,9 @@ void CrossfeedGuiApp::apply_params(bool enabled, float level_db, float freq_hz,
     state.level_db = level_db;
     state.freq_hz = freq_hz;
     state.delay_us = delay_us;
-    state.phase_apf_hz = phase_apf_hz;
-    state.center_trim_db = center_trim_db;
-    state.shadow_hz = shadow_hz;
-    state.advanced_effects = advanced_effects;
 
     std::ostringstream ss;
+    ss.imbue(std::locale::classic());
     ss << std::fixed << std::setprecision(1);
     ss << "SET enabled=" << (enabled ? "1" : "0")
        << " level=" << level_db
@@ -434,14 +473,7 @@ void CrossfeedGuiApp::apply_params(bool enabled, float level_db, float freq_hz,
        << " freq=" << freq_hz
        << std::setprecision(1)
        << " delay=" << delay_us
-       << std::setprecision(0)
-       << " phase=" << phase_apf_hz
-       << std::setprecision(1)
-       << " trim=" << center_trim_db
-       << std::setprecision(0)
-       << " shadow=" << shadow_hz
-       << " advanced=" << (advanced_effects ? "1" : "0")
-       << " legacy=" << (state.legacy_voicing ? "1" : "0")
+       << " limiter=" << (state.limiter ? "1" : "0")
        << std::setprecision(2) << " preamp=" << state.preamp_db;
     const std::string command = ss.str();
     if (!preview_mode) {
@@ -460,8 +492,7 @@ void CrossfeedGuiApp::apply_params(bool enabled, float level_db, float freq_hz,
 }
 
 void CrossfeedGuiApp::reset_to_defaults() {
-    apply_params(true, DEFAULT_LEVEL_DB, DEFAULT_FREQ_HZ, DEFAULT_DELAY_US,
-                 DEFAULT_PHASE_APF_HZ, DEFAULT_CENTER_TRIM_DB, DEFAULT_SHADOW_HZ, true);
+    apply_params(true, DEFAULT_LEVEL_DB, DEFAULT_FREQ_HZ, DEFAULT_DELAY_US);
 }
 
 void CrossfeedGuiApp::toggle_enabled() {
@@ -486,8 +517,6 @@ std::string CrossfeedGuiApp::fallback_pill_text(uint32_t sample_rate) {
 }
 
 std::string CrossfeedGuiApp::about_shortcuts_text() {
-    // Generated from the preset table so the listed range can never drift
-    // from the actual Ctrl+1..N bindings.
     constexpr size_t preset_count = sizeof(g_presets) / sizeof(g_presets[0]);
     std::string text = "Keyboard Shortcuts:\n"
         "• Ctrl+B: Toggle bypass (A/B test)\n"
@@ -521,68 +550,47 @@ void CrossfeedGuiApp::update_ui() {
         gtk_stack_set_visible_child_name(GTK_STACK(main_stack), "controls");
         tray_.maybe_notify();
 
-        // Update primary sliders
         if (std::fabs(gtk_adjustment_get_value(level_adj) - state.level_db) > 0.05) {
             gtk_adjustment_set_value(level_adj, state.level_db);
         }
         if (std::fabs(gtk_adjustment_get_value(freq_adj) - state.freq_hz) > 1.0) {
             gtk_adjustment_set_value(freq_adj, state.freq_hz);
         }
-
-        // Update spatial controls
         if (delay_adj && std::fabs(gtk_adjustment_get_value(delay_adj) - state.delay_us) > 1.0) {
             gtk_adjustment_set_value(delay_adj, state.delay_us);
         }
-        if (phase_adj && std::fabs(gtk_adjustment_get_value(phase_adj) - state.phase_apf_hz) > 5.0) {
-            gtk_adjustment_set_value(phase_adj, state.phase_apf_hz);
-        }
-        if (trim_adj && std::fabs(gtk_adjustment_get_value(trim_adj) - state.center_trim_db) > 0.05) {
-            gtk_adjustment_set_value(trim_adj, state.center_trim_db);
-        }
-        if (shadow_adj && std::fabs(gtk_adjustment_get_value(shadow_adj) - state.shadow_hz) > 10.0) {
-            gtk_adjustment_set_value(shadow_adj, state.shadow_hz);
-        }
 
-        // Update mode switch & advanced widgets sensitivity
-        if (effects_switch) {
-            if (gtk_switch_get_active(GTK_SWITCH(effects_switch)) != state.advanced_effects) {
-                gtk_switch_set_active(GTK_SWITCH(effects_switch), state.advanced_effects);
-            }
-            if (gtk_switch_get_state(GTK_SWITCH(effects_switch)) != state.advanced_effects) {
-                gtk_switch_set_state(GTK_SWITCH(effects_switch), state.advanced_effects);
-            }
-        }
-        if (advanced_controls_box) {
-            gtk_widget_set_sensitive(advanced_controls_box, state.advanced_effects);
-        }
-        if (effects_desc_label) {
-            if (state.advanced_effects) {
-                gtk_label_set_text(GTK_LABEL(effects_desc_label), "Delay, phase rotation, head shadow and output trim.");
-            } else {
-                gtk_label_set_text(GTK_LABEL(effects_desc_label), "Pure crossfeed · direct shelf and low-pass blend only.");
-            }
-        }
-
-        // Keep controls and engine actions usable while comparing bypass.
         update_response();
-
-        // Update preset indicator, buttons highlight, and header subtitle
         update_preset_and_subtitle();
 
-        // Details box
+        if (enable_label) {
+            GtkStyleContext* es = gtk_widget_get_style_context(enable_label);
+            if (state.enabled) gtk_style_context_remove_class(es, "dim-label");
+            else gtk_style_context_add_class(es, "dim-label");
+        }
         if (status_dot_label) {
+            GtkStyleContext* sc = gtk_widget_get_style_context(status_dot_label);
+            gtk_style_context_remove_class(sc, "cf-pill-ok");
+            gtk_style_context_remove_class(sc, "cf-pill-warn");
+            gtk_style_context_remove_class(sc, "cf-pill-muted");
             if (state.output_state == "waiting") {
                 gtk_label_set_text(GTK_LABEL(status_dot_label), "Waiting for output");
+                gtk_style_context_add_class(sc, "cf-pill-warn");
             } else if (state.output_state == "reconnecting") {
                 gtk_label_set_text(GTK_LABEL(status_dot_label), "Reconnecting");
+                gtk_style_context_add_class(sc, "cf-pill-warn");
             } else if (state.output_state == "user_default") {
                 gtk_label_set_text(GTK_LABEL(status_dot_label), "User moved default output");
+                gtk_style_context_add_class(sc, "cf-pill-warn");
             } else if (state.passthrough) {
                 gtk_label_set_text(GTK_LABEL(status_dot_label), "Passthrough");
+                gtk_style_context_add_class(sc, "cf-pill-warn");
             } else if (state.enabled) {
                 gtk_label_set_text(GTK_LABEL(status_dot_label), preview_mode ? "Preview" : "Active");
+                gtk_style_context_add_class(sc, "cf-pill-ok");
             } else {
                 gtk_label_set_text(GTK_LABEL(status_dot_label), "Original audio");
+                gtk_style_context_add_class(sc, "cf-pill-muted");
             }
         }
         if (fallback_pill) {
@@ -592,11 +600,7 @@ void CrossfeedGuiApp::update_ui() {
             }
         }
         if (backend_val_label) {
-            std::string bk = state.backend;
-            if (bk == "pipewire") bk = "PipeWire";
-            else if (bk == "pulse") bk = "PulseAudio";
-            else if (bk == "alsa") bk = "ALSA";
-            gtk_label_set_text(GTK_LABEL(backend_val_label), bk.c_str());
+            gtk_label_set_text(GTK_LABEL(backend_val_label), state.backend.c_str());
         }
         if (target_val_label) {
             std::string friendly = format_friendly_sink_name(state.target);
@@ -613,6 +617,7 @@ void CrossfeedGuiApp::update_ui() {
         }
         if (latency_val_label) {
             std::ostringstream lat;
+            lat.imbue(std::locale::classic());
             if (state.reported_latency_ms > 0.0f) {
                 lat << "Path latency ~" << std::fixed << std::setprecision(1)
                     << state.reported_latency_ms << " ms (reported) · "
@@ -625,14 +630,7 @@ void CrossfeedGuiApp::update_ui() {
             gtk_widget_set_tooltip_text(latency_val_label, "Reported stream/graph latency where the server provides it, plus the audio block duration. This is not an end-to-end hardware-latency measurement.");
         }
 
-        // Tray indicator
         tray_.apply_running(state);
-        if (voicing_classic_ && voicing_flat_) {
-            const bool classic_active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(voicing_classic_));
-            if (classic_active != state.legacy_voicing)
-                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(
-                    state.legacy_voicing ? voicing_classic_ : voicing_flat_), TRUE);
-        }
     }
 
     update_listening();
@@ -653,8 +651,6 @@ void CrossfeedGuiApp::refresh_from_engine() {
         }
         if (first_refresh_) {
             first_refresh_ = false;
-            // GUI launch with no engine: auto-start once (async; its own
-            // reply refreshes the UI).
             if (!state.running) {
                 start_engine();
                 return;
@@ -664,25 +660,23 @@ void CrossfeedGuiApp::refresh_from_engine() {
     });
 }
 
-// Callbacks
 gboolean CrossfeedGuiApp::on_poll_timer(gpointer user_data) {
     auto* app = static_cast<CrossfeedGuiApp*>(user_data);
 
-    // Check if the binary was updated/replaced on disk (manual build or update)
-    if (!app->preview_mode && ++app->binary_check_counter_ >= 10) { // every ~2 seconds
+    // Surface an unobtrusive reload banner if the binary changed on disk; never
+    // interrupt live playback by killing the engine automatically.
+    if (!app->preview_mode && !app->update_banner_shown_ && ++app->binary_check_counter_ >= 10) {
         app->binary_check_counter_ = 0;
         const std::string exe = get_self_executable_path();
         struct stat st;
         if (stat(exe.c_str(), &st) == 0 && app->binary_mtime_ != 0) {
             if (st.st_mtime != app->binary_mtime_ || st.st_ino != app->binary_inode_) {
-                // Binary was updated on disk! Cleanly re-exec into the new binary.
-                on_upgrade_restart_response(nullptr, 0, nullptr);
-                return G_SOURCE_REMOVE;
+                app->update_banner_shown_ = true;
+                if (app->update_banner_) gtk_widget_show(app->update_banner_);
             }
         }
     }
 
-    // One poll in flight at a time: a slow engine must not stack requests.
     if (!app->suppress_events && app->slider_ipc_timeout_id == 0 && !app->poll_in_flight_) {
         app->poll_in_flight_ = true;
         app->bridge_post([] {
@@ -724,51 +718,20 @@ void CrossfeedGuiApp::on_switch_changed(GObject* object, GParamSpec*, gpointer u
     }
 }
 
-gboolean CrossfeedGuiApp::on_effects_state_set(GtkSwitch* sw, gboolean state, gpointer user_data) {
-    auto* app = static_cast<CrossfeedGuiApp*>(user_data);
-    if (app->suppress_events) return FALSE;
-    gtk_switch_set_state(sw, state);
-    gtk_switch_set_active(sw, state);
-    if (app->state.advanced_effects != state) {
-        app->state.advanced_effects = state;
-        app->apply_current_ui_params(app->state.enabled);
-    }
-    return TRUE;
-}
-
-void CrossfeedGuiApp::on_effects_changed(GObject* object, GParamSpec*, gpointer user_data) {
-    auto* app = static_cast<CrossfeedGuiApp*>(user_data);
-    if (app->suppress_events) return;
-    gboolean val = gtk_switch_get_active(GTK_SWITCH(object));
-    if (app->state.advanced_effects != val) {
-        gtk_switch_set_state(GTK_SWITCH(object), val);
-        app->state.advanced_effects = val;
-        app->apply_current_ui_params(app->state.enabled);
-    }
-}
-
 void CrossfeedGuiApp::apply_current_ui_params(bool en) {
     float lvl = static_cast<float>(gtk_adjustment_get_value(level_adj));
     float frq = static_cast<float>(gtk_adjustment_get_value(freq_adj));
     float del = delay_adj ? static_cast<float>(gtk_adjustment_get_value(delay_adj)) : state.delay_us;
-    float phs = phase_adj ? static_cast<float>(gtk_adjustment_get_value(phase_adj)) : state.phase_apf_hz;
-    float trm = trim_adj ? static_cast<float>(gtk_adjustment_get_value(trim_adj)) : state.center_trim_db;
-    float shd = shadow_adj ? static_cast<float>(gtk_adjustment_get_value(shadow_adj)) : state.shadow_hz;
-    bool adv = state.advanced_effects;
-    apply_params(en, lvl, frq, del, phs, trm, shd, adv);
+    apply_params(en, lvl, frq, del);
 }
 
 void CrossfeedGuiApp::on_any_slider_changed(GtkAdjustment* /*adj*/, gpointer user_data) {
     auto* app = static_cast<CrossfeedGuiApp*>(user_data);
     if (app->suppress_events) return;
 
-    // Update the local readouts and cached response immediately.
     app->state.level_db = static_cast<float>(gtk_adjustment_get_value(app->level_adj));
     app->state.freq_hz = static_cast<float>(gtk_adjustment_get_value(app->freq_adj));
     if (app->delay_adj) app->state.delay_us = static_cast<float>(gtk_adjustment_get_value(app->delay_adj));
-    if (app->phase_adj) app->state.phase_apf_hz = static_cast<float>(gtk_adjustment_get_value(app->phase_adj));
-    if (app->trim_adj) app->state.center_trim_db = static_cast<float>(gtk_adjustment_get_value(app->trim_adj));
-    if (app->shadow_adj) app->state.shadow_hz = static_cast<float>(gtk_adjustment_get_value(app->shadow_adj));
 
     app->update_preset_and_subtitle();
     app->update_response();
@@ -776,8 +739,7 @@ void CrossfeedGuiApp::on_any_slider_changed(GtkAdjustment* /*adj*/, gpointer use
     app->update_listening();
     app->suppress_events = false;
 
-    // Debounce IPC write: 30ms
-    if (app->slider_ipc_timeout_id == 0) {
+    if (!app->preview_mode && app->slider_ipc_timeout_id == 0) {
         app->slider_ipc_timeout_id = g_timeout_add(30, on_slider_debounce_timeout, app);
     }
 }
@@ -786,10 +748,7 @@ void CrossfeedGuiApp::on_preset_button_clicked(GtkWidget* /*button*/, gpointer u
     auto* app = instance;
     auto* preset = static_cast<const CrossfeedPreset*>(user_data);
     bool en = app->master_switch ? gtk_switch_get_active(GTK_SWITCH(app->master_switch)) : app->state.enabled;
-    app->apply_params(en, preset->level_db, preset->freq_hz,
-                      preset->delay_us, preset->phase_apf_hz,
-                      preset->center_trim_db, preset->shadow_hz,
-                      true);
+    app->apply_params(en, preset->level_db, preset->freq_hz, preset->delay_us);
 }
 
 void CrossfeedGuiApp::on_reset_defaults_clicked(GtkWidget* /*widget*/, gpointer user_data) {
@@ -798,7 +757,7 @@ void CrossfeedGuiApp::on_reset_defaults_clicked(GtkWidget* /*widget*/, gpointer 
 }
 
 void CrossfeedGuiApp::run_gui_upgrade() {
-    if (preview_mode) return;
+    if (preview_mode || upgrade_in_flight_) return;
     GtkWidget* prog_dlg = gtk_message_dialog_new(
         window ? GTK_WINDOW(window) : nullptr,
         GTK_DIALOG_MODAL,
@@ -812,13 +771,12 @@ void CrossfeedGuiApp::run_gui_upgrade() {
     );
     gtk_widget_show_all(prog_dlg);
 
-    if (upgrade_thread_.joinable()) upgrade_thread_.join(); // A prior upgrade finished long ago.
+    if (upgrade_thread_.joinable()) upgrade_thread_.join();
+    upgrade_in_flight_ = true;
     upgrade_thread_ = std::thread([this, prog_dlg, alive = alive_flag_]() {
-        std::string exe = get_self_executable_path();
-        // --json surfaces structured failures (checksum mismatch etc.).
-        std::string cmd = "\"" + exe + "\" upgrade --json";
-        int ret = system(cmd.c_str());
-        bool ok = (WIFEXITED(ret) && WEXITSTATUS(ret) == 0);
+        const std::string exe = get_self_executable_path();
+        const int exit_code = spawn_self_sync({exe.c_str(), "upgrade", "--json", nullptr});
+        const bool ok = (exit_code == 0);
 
         struct UpgradeResult {
             CrossfeedGuiApp* app;
@@ -831,14 +789,14 @@ void CrossfeedGuiApp::run_gui_upgrade() {
         g_idle_add([](gpointer p) -> gboolean {
             auto* r = static_cast<UpgradeResult*>(p);
             if (r->alive->load(std::memory_order_acquire)) {
-                delete r; // The app is gone; never touch stale widgets.
+                delete r;
                 return G_SOURCE_REMOVE;
             }
+            r->app->upgrade_in_flight_ = false;
             gtk_widget_destroy(r->prog_dlg);
 
             if (r->ok) {
-                // Upgrade succeeded; immediately and cleanly restart with the updated binary!
-                on_upgrade_restart_response(nullptr, 0, nullptr);
+                r->app->restart_after_upgrade();
             } else {
                 GtkWidget* err_dlg = gtk_message_dialog_new(
                     r->app->window ? GTK_WINDOW(r->app->window) : nullptr,
@@ -863,22 +821,13 @@ void CrossfeedGuiApp::run_gui_upgrade() {
 
 void CrossfeedGuiApp::on_check_updates_clicked(GtkWidget* /*widget*/, gpointer user_data) {
     auto* app = static_cast<CrossfeedGuiApp*>(user_data);
-    if (!app || app->preview_mode) return;
+    if (!app || app->preview_mode || app->update_check_in_flight_) return;
 
-    if (app->update_check_thread_.joinable()) app->update_check_thread_.join(); // A prior check finished long ago.
+    if (app->update_check_thread_.joinable()) app->update_check_thread_.join();
+    app->update_check_in_flight_ = true;
     app->update_check_thread_ = std::thread([app, alive = app->alive_flag_]() {
-        std::string exe = get_self_executable_path();
-        std::string cmd = "\"" + exe + "\" check-update --json 2>/dev/null";
-
-        std::string json_output;
-        FILE* fp = popen(cmd.c_str(), "r");
-        if (fp) {
-            char buf[512];
-            while (fgets(buf, sizeof(buf), fp)) {
-                json_output += buf;
-            }
-            pclose(fp);
-        }
+        const std::string exe = get_self_executable_path();
+        const std::string json_output = capture_self_output({exe.c_str(), "check-update", "--json", nullptr});
 
         auto* data = new UpdateCheckData();
         data->app = app;
@@ -899,10 +848,11 @@ void CrossfeedGuiApp::on_check_updates_clicked(GtkWidget* /*widget*/, gpointer u
         g_idle_add([](gpointer p) -> gboolean {
             auto* d = static_cast<UpdateCheckData*>(p);
             if (d->alive->load(std::memory_order_acquire)) {
-                delete d; // The app is gone; never touch stale widgets.
+                delete d;
                 return G_SOURCE_REMOVE;
             }
             CrossfeedGuiApp* a = d->app;
+            a->update_check_in_flight_ = false;
 
             if (!d->success) {
                 GtkWidget* msg = gtk_message_dialog_new(
@@ -935,14 +885,17 @@ void CrossfeedGuiApp::on_check_updates_clicked(GtkWidget* /*widget*/, gpointer u
                 GtkWidget* vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
 
                 GtkWidget* title = gtk_label_new(nullptr);
-                std::string title_str = "<span size='large' weight='bold'>A new version of Crossfeed is available!</span>";
-                gtk_label_set_markup(GTK_LABEL(title), title_str.c_str());
+                gtk_label_set_markup(GTK_LABEL(title), "<span size='large' weight='bold'>A new version of Crossfeed is available!</span>");
                 gtk_label_set_xalign(GTK_LABEL(title), 0.0);
                 gtk_box_pack_start(GTK_BOX(vbox), title, FALSE, FALSE, 0);
 
+                gchar* esc_current = g_markup_escape_text(d->current_ver.c_str(), -1);
+                gchar* esc_latest = g_markup_escape_text(d->latest_ver.c_str(), -1);
                 std::ostringstream desc;
-                desc << "Current version: <b>" << d->current_ver << "</b>\n"
-                     << "Latest release:  <b>v" << d->latest_ver << "</b>";
+                desc << "Current version: <b>" << (esc_current ? esc_current : "") << "</b>\n"
+                     << "Latest release:  <b>v" << (esc_latest ? esc_latest : "") << "</b>";
+                g_free(esc_current);
+                g_free(esc_latest);
                 if (d->commits_behind > 0) {
                     desc << "\n(" << d->commits_behind << " newer commit(s) on git branch)";
                 }
@@ -958,7 +911,7 @@ void CrossfeedGuiApp::on_check_updates_clicked(GtkWidget* /*widget*/, gpointer u
 
                 gint res = gtk_dialog_run(GTK_DIALOG(dlg));
                 if (res == GTK_RESPONSE_HELP) {
-                    std::string url = d->release_url.empty() ? "https://github.com/cecep-91/linux-crossfeed/releases" : d->release_url;
+                    const std::string url = safe_release_url(d->release_url);
                     gtk_show_uri_on_window(a->window ? GTK_WINDOW(a->window) : nullptr, url.c_str(), GDK_CURRENT_TIME, nullptr);
                     gtk_widget_destroy(dlg);
                 } else if (res == GTK_RESPONSE_APPLY) {
@@ -995,7 +948,7 @@ void CrossfeedGuiApp::on_about_clicked(GtkWidget* /*widget*/, gpointer user_data
     gtk_about_dialog_set_program_name(GTK_ABOUT_DIALOG(dialog), "PipeWire Crossfeed");
     gtk_about_dialog_set_version(GTK_ABOUT_DIALOG(dialog), CROSSFEED_VERSION_STRING);
     std::string comments = "Standalone ultra-low-latency headphone crossfeed audio processor.\n"
-        "Reduces headphone listening fatigue and spatializes stereo imaging.\n\n"
+        "Reduces headphone listening fatigue with a flat-mono complementary filter.\n\n"
         + about_shortcuts_text() +
         "\n\nEasy Upgrades:\n"
         "• Menu > Check for Updates... (in-app one-click update)\n"
@@ -1042,7 +995,6 @@ void CrossfeedGuiApp::on_app_quit(GtkWidget* /*item*/, gpointer user_data) {
         app->slider_ipc_timeout_id = 0;
     }
     if (!app->quit_keeps_engine) app->stop_engine(false);
-    // When systemd owns the engine, quitting the GUI leaves it running.
     if (app->g_app) {
         g_application_release(G_APPLICATION(app->g_app));
         g_application_quit(G_APPLICATION(app->g_app));

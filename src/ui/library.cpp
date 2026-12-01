@@ -5,6 +5,25 @@
 
 namespace crossfeed {
 
+void CrossfeedGuiApp::update_library_preview() {
+    if (!library_preview_label || !library_combo) return;
+    const int idx = gtk_combo_box_get_active(GTK_COMBO_BOX(library_combo));
+    if (idx >= 0 && idx < int(user_presets.size())) {
+        const auto& p = user_presets[idx].params;
+        std::ostringstream ss;
+        ss.imbue(std::locale::classic());
+        ss << std::fixed << std::setprecision(1) << p.level_db << "\xC2\xA0" "dB blend · "
+           << std::setprecision(0) << p.freq_hz << "\xC2\xA0Hz · "
+           << p.delay_us << "\xC2\xA0µs · Preamp "
+           << std::showpos << std::setprecision(1) << p.preamp_db << "\xC2\xA0" "dB";
+        if (p.limiter) ss << " · Limiter";
+        gtk_label_set_text(GTK_LABEL(library_preview_label), ss.str().c_str());
+        gtk_widget_show(library_preview_label);
+    } else {
+        gtk_widget_hide(library_preview_label);
+    }
+}
+
 void CrossfeedGuiApp::refresh_library(int selected) {
     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(library_combo));
     for (const auto& preset : user_presets)
@@ -12,10 +31,14 @@ void CrossfeedGuiApp::refresh_library(int selected) {
     if (!user_presets.empty()) gtk_combo_box_set_active(GTK_COMBO_BOX(library_combo),
         selected >= 0 && selected < int(user_presets.size()) ? selected : 0);
     gtk_widget_set_sensitive(library_load_button, !user_presets.empty());
+    GtkStyleContext* load_style = gtk_widget_get_style_context(library_load_button);
+    if (!user_presets.empty()) gtk_style_context_add_class(load_style, "suggested-action");
+    else gtk_style_context_remove_class(load_style, "suggested-action");
     for (auto* item : library_selection_actions) {
         const std::string action = static_cast<const char*>(g_object_get_data(G_OBJECT(item), "preset-action"));
         gtk_widget_set_sensitive(item, !user_presets.empty() && !(preview_mode && action == "Export"));
     }
+    update_library_preview();
     gtk_label_set_text(GTK_LABEL(library_label), library_error.empty() ?
         (preview_mode ? "Preview library · changes are not saved." : "Save your own sound or share a .crossfeed preset file.") : library_error.c_str());
 }
@@ -60,8 +83,8 @@ void CrossfeedGuiApp::library_action(const std::string& action) {
         if (selected < 0) return;
         const auto p = user_presets[selected].params;
         state.preamp_db = p.preamp_db;
-        apply_params(true, p.level_db, p.freq_hz, p.delay_us, p.phase_apf_hz,
-                     p.center_trim_db, p.shadow_hz, p.advanced_effects);
+        state.limiter = p.limiter;
+        apply_params(true, p.level_db, p.freq_hz, p.delay_us);
         return;
     }
     auto next = user_presets;
@@ -134,12 +157,23 @@ GtkWidget* CrossfeedGuiApp::build_library() {
         g_object_set(cell->data, "ellipsize", PANGO_ELLIPSIZE_END, "max-width-chars", 30, nullptr);
     g_list_free(cells);
     gtk_box_pack_start(GTK_BOX(box), library_combo, FALSE, FALSE, 0);
+    g_signal_connect(library_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer data) {
+        static_cast<CrossfeedGuiApp*>(data)->update_library_preview();
+    }), this);
+    library_preview_label = make_label("", "cf-caption");
+    add_class(library_preview_label, "dim-label");
+    gtk_box_pack_start(GTK_BOX(box), library_preview_label, FALSE, FALSE, 0);
     GtkWidget* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     const char* names[] = {"Use preset", "Save current…"};
     const char* commands[] = {"Load", "Save"};
     for (unsigned i = 0; i < 2; ++i) {
         GtkWidget* button = gtk_button_new_with_label(names[i]);
         if (i == 0) library_load_button = button;
+        if (i == 1) {
+            gtk_button_set_image(GTK_BUTTON(button),
+                gtk_image_new_from_icon_name("document-save-symbolic", GTK_ICON_SIZE_BUTTON));
+            gtk_button_set_always_show_image(GTK_BUTTON(button), TRUE);
+        }
         g_object_set_data_full(G_OBJECT(button), "preset-action", g_strdup(commands[i]), g_free);
         g_signal_connect(button, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
             static_cast<CrossfeedGuiApp*>(data)->library_action(

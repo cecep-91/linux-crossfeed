@@ -134,4 +134,12 @@ with session([]) as (command, state):
     assert calls(state(), ["move-sink-input"]) == []
     assert ["set-default-sink", "analog.speakers"] in calls(state(), ["set-default-sink"])
 
-print("PASS: Pulse load/unload only moves streams on the crossfeed sink; foreign playback is never hijacked.")
+# Hostile original default sink name must never be interpolated into unload shell commands.
+with session([[100, SPEAKERS], [101, CF]]) as (command, state):
+    assert command("PRIME foo$(id) analog.speakers") == "ok"
+    assert command("LOAD") == "loaded"
+    assert command("UNLOAD") == "unloaded"
+    assert calls(state(), ["set-default-sink"]) == [["set-default-sink", "crossfeed"]]
+    assert [m[1] for m in calls(state(), ["move-sink-input"])] == ["100"]
+
+print("PASS: Pulse load/unload only moves streams on the crossfeed sink; hostile sink names are never passed to shell.")

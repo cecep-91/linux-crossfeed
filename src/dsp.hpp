@@ -9,17 +9,20 @@
 
 namespace crossfeed {
 
-constexpr float DEFAULT_LEVEL_DB = -10.0f;
-constexpr float DEFAULT_FREQ_HZ = 700.0f;
+constexpr float DEFAULT_LEVEL_DB = -9.5f;
+constexpr float DEFAULT_FREQ_HZ = 650.0f;
 constexpr float MIN_LEVEL_DB = -30.0f;
 constexpr float MAX_LEVEL_DB = -3.0f;
 constexpr float MIN_FREQ_HZ = 200.0f;
 constexpr float MAX_FREQ_HZ = 2000.0f;
-constexpr float FULL_GAIN2 = 0.316f;
-constexpr float FULL_DIR_GAIN = -1.5f;
 constexpr float MIN_SAMPLE_RATE = 8000.0f;
 constexpr float MAX_SAMPLE_RATE = 192000.0f;
 constexpr float TRANSITION_SECONDS = 0.020f;
+
+// Optional extra cross-ear delay on top of the filter's natural group delay.
+constexpr float DEFAULT_DELAY_US = 0.0f;
+constexpr float MIN_DELAY_US = 0.0f;
+constexpr float MAX_DELAY_US = 500.0f;
 
 // Stereo-linked lookahead brickwall limiter (post-mix, optional). The detector
 // also feeds a 4x Catmull-Rom inter-sample-peak estimate into the peak hold,
@@ -28,54 +31,26 @@ constexpr float LIMITER_CEILING_LINEAR = 0.988553f; // -0.1 dBFS target
 constexpr float LIMITER_LOOKAHEAD_SECONDS = 0.005f;
 constexpr float LIMITER_RELEASE_SECONDS = 0.080f;
 
-// Flat-mono voicing (legacy_voicing = false): the direct path is a pure flat
-// tap and the cross gain is capped so |mono| stays within +-1.5 dB of unity
-// by the triangle inequality, for ANY cross-path phase (delay, APF, shadow).
-constexpr float FLAT_MONO_MAX_CROSS_DB = -16.2f; // ~= 0.155 linear: +1.25/-1.45 dB worst case.
-constexpr float FLAT_MONO_MAX_CROSS = 0.1549f;
-
-// Extended / Advanced Crossfeed Constants
-constexpr float DEFAULT_DELAY_US = 280.0f;
-constexpr float MIN_DELAY_US = 0.0f;
-constexpr float MAX_DELAY_US = 800.0f;
-
-constexpr float DEFAULT_PHASE_APF_HZ = 1500.0f;
-constexpr float MIN_PHASE_APF_HZ = 200.0f;
-constexpr float MAX_PHASE_APF_HZ = 4000.0f;
-
-constexpr float DEFAULT_CENTER_TRIM_DB = -1.5f;
-constexpr float MIN_CENTER_TRIM_DB = -6.0f;
-constexpr float MAX_CENTER_TRIM_DB = 0.0f;
-
-constexpr float DEFAULT_SHADOW_HZ = 3000.0f;
-constexpr float MIN_SHADOW_HZ = 1000.0f;
-constexpr float MAX_SHADOW_HZ = 8000.0f;
-
-struct BiquadCoeffs {
+struct OnePoleCoeffs {
     float b0 = 1.0f;
     float b1 = 0.0f;
-    float b2 = 0.0f;
     float a1 = 0.0f;
-    float a2 = 0.0f;
 };
 
-class Biquad {
+class OnePole {
 public:
-    inline float process(float in, const BiquadCoeffs& c) noexcept {
+    inline float process(float in, const OnePoleCoeffs& c) noexcept {
         float out = c.b0 * in + s1_;
-        s1_ = c.b1 * in - c.a1 * out + s2_;
-        s2_ = c.b2 * in - c.a2 * out;
+        s1_ = c.b1 * in - c.a1 * out;
         return out;
     }
 
     void reset() noexcept {
         s1_ = 0.0f;
-        s2_ = 0.0f;
     }
 
 private:
     float s1_ = 0.0f;
-    float s2_ = 0.0f;
 };
 
 class DelayLine {
@@ -135,7 +110,7 @@ private:
 };
 
 // The worst-case cross-ear delay must fit the delay line at the maximum
-// sample rate, with headroom for the linear-interpolation read window.
+// sample rate, with headroom for the interpolation read window.
 static_assert(MAX_DELAY_US * MAX_SAMPLE_RATE / 1e6 < DelayLine::BUFFER_SIZE - 8,
     "maximum cross-ear delay must fit the delay line at 192 kHz with headroom");
 
@@ -221,25 +196,14 @@ struct FilterParams {
     float level_db = DEFAULT_LEVEL_DB;
     float freq_hz = DEFAULT_FREQ_HZ;
     float delay_us = DEFAULT_DELAY_US;
-    float phase_apf_hz = DEFAULT_PHASE_APF_HZ;
-    float center_trim_db = DEFAULT_CENTER_TRIM_DB;
-    float shadow_hz = DEFAULT_SHADOW_HZ;
-    bool advanced_effects = true;
     bool enabled = true;
     bool limiter = false;
-    bool legacy_voicing = true; // true: exact historical sound; false: flat-mono voicing.
     float preamp_db = 0.0f;
     float preamp_linear = 1.0f;
 
-    BiquadCoeffs dir_coeffs;
-    BiquadCoeffs cross_coeffs;
-    BiquadCoeffs apf_coeffs;
-    BiquadCoeffs shadow_coeffs;
-
-    float gain2 = FULL_GAIN2;
-    float cross_gain = FULL_GAIN2; // Effective cross gain (capped in flat-mono voicing).
-    float trim_linear = 0.8414f;
-    float delay_samples = 13.44f;
+    OnePoleCoeffs cross_coeffs;
+    float cross_gain = 0.2509f; // g / (1 + g) for exact |level_db| DC separation
+    float delay_samples = 0.0f;
 };
 
 struct ListeningStatus {
@@ -251,10 +215,7 @@ struct ListeningStatus {
     // Per-channel peaks for real metering (combined fields kept for older clients).
     float in_l = 0, in_r = 0, out_l = 0, out_r = 0;
     float hold_in_l = 0, hold_in_r = 0, hold_out_l = 0, hold_out_r = 0;
-    // 4x-oversampled true peaks, interpolated per channel (linear; 0 when not
-    // computed this block). Per-channel interpolation matters: a series that
-    // switches to the louder channel per sample can miss inter-sample overs
-    // on anti-phase stereo content.
+    // 4x-oversampled true peaks, interpolated per channel.
     float tp_in = 0, tp_out = 0;
     // Block RMS of the stereo output (mean of L^2+R^2 over frames).
     float rms_out = 0;
@@ -269,9 +230,7 @@ public:
 
     bool set_params(float sample_rate, float level_db, float freq_hz, bool enabled);
     bool set_all_params(float sample_rate, float level_db, float freq_hz,
-                        float delay_us, float phase_apf_hz, float center_trim_db,
-                        float shadow_hz, bool advanced_effects, bool enabled,
-                        bool limiter = false, bool legacy_voicing = true);
+                        float delay_us, bool enabled, bool limiter = false);
 
     bool set_snapshot(FilterParams params);
     bool set_preamp_db(float value);
@@ -285,22 +244,14 @@ public:
     bool set_level_db(float level_db);
     bool set_freq_hz(float freq_hz);
     bool set_delay_us(float delay_us);
-    bool set_phase_apf_hz(float phase_apf_hz);
-    bool set_center_trim_db(float center_trim_db);
-    bool set_shadow_hz(float shadow_hz);
-    void set_advanced_effects(bool enabled);
     void set_enabled(bool enabled);
     void set_limiter(bool enabled);
 
     bool is_enabled() const;
-    bool get_advanced_effects() const;
     bool get_limiter() const;
     float get_level_db() const;
     float get_freq_hz() const;
     float get_delay_us() const;
-    float get_phase_apf_hz() const;
-    float get_center_trim_db() const;
-    float get_shadow_hz() const;
     float get_sample_rate() const;
     FilterParams get_params() const; // Non-RT, coherent control snapshot.
     FilterParams get_requested_params() const; // Non-RT, pristine user target settings.
@@ -319,9 +270,7 @@ public:
     // Zero-allocation planar (separate L and R channel buffers) processing for native PipeWire graph
     void process_planar(const float* in_l, const float* in_r, float* out_l, float* out_r, size_t frames) noexcept;
 
-    static void compute_lowshelf(BiquadCoeffs& out, float sample_rate, float freq, float q, float gain_db);
-    static void compute_lowpass(BiquadCoeffs& out, float sample_rate, float freq, float q);
-    static void compute_allpass(BiquadCoeffs& out, float sample_rate, float freq, float q);
+    static void compute_lowpass_1p(OnePoleCoeffs& out, float sample_rate, float freq);
 
 private:
     static bool normalize_params(FilterParams& params);
@@ -355,7 +304,7 @@ private:
 
     struct Engine {
         FilterParams params;
-        Biquad dir_l, dir_r, cross_l, cross_r, apf_l, apf_r, shadow_l, shadow_r;
+        OnePole cross_l, cross_r;
         DelayLine delay_l, delay_r;
         float delay_samples = 0.0f;
         float delay_step = 0.0f;
@@ -381,9 +330,6 @@ private:
     float lim_release_coef_ = 1.0f;
     float limiter_config_rate_ = 0.0f;
     bool limiter_on_ = false;
-    // Pre-ring signal histories for the inter-sample-peak estimate. The
-    // segment they complete is still two samples away from emerging, so the
-    // attack converges before the overshoot leaves the lookahead ring.
     float lim_tp_l_[4] = {0, 0, 0, 0}, lim_tp_r_[4] = {0, 0, 0, 0};
     unsigned lim_tp_fill_ = 0;
     void configure_limiter(float sample_rate) noexcept;
@@ -405,6 +351,7 @@ private:
     float block_limiter_gain_ = 1.0f; // Audio thread only; per-block minimum.
     bool block_input_invalid_ = false; // Audio thread only; per-block detection.
     bool input_reset_pending_ = false; // Audio thread only; state purge at next block.
+    void reset_true_peak_history() noexcept;
     void meter_sample(float l, float r, float out_l, float out_r) noexcept;
     void publish_meters() noexcept;
     // Inverse triple buffer: RT writer, serialized non-RT telemetry readers.
@@ -413,7 +360,6 @@ private:
     mutable unsigned meter_read_ = 1;
     mutable std::atomic<unsigned> meter_exchange_{2};
     mutable std::mutex meter_read_mutex_;
-
 };
 
 } // namespace crossfeed

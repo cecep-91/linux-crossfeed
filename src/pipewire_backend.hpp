@@ -16,11 +16,6 @@ namespace crossfeed {
 bool is_valid_port_name(const std::string& name);
 struct DumpView; // Defined in the implementation: one pw-dump pass distilled.
 
-struct InterceptedStream {
-    std::string out_l;
-    std::string out_r;
-};
-
 class PipeWireBackend : public AudioBackend {
 public:
     PipeWireBackend();
@@ -66,6 +61,7 @@ private:
     bool load_null_sink();
     void unload_null_sink();
     void link_manager_loop();
+    void migrate_inputs_to_crossfeed(bool fallback_shell);
     void restore_all_links();
     void cleanup();
     void activate_routing();
@@ -100,7 +96,9 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> failed_{false};
     bool pw_initialized_ = false;
-    bool routing_active_ = false;
+    std::atomic<bool> routing_active_{false};
+    std::atomic<bool> excluded_dirty_{false};
+    std::atomic<bool> wake_worker_{false};
     mutable std::mutex target_mutex_;
     std::string reported_target_;
     struct spa_source* control_timer_ = nullptr;

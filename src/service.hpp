@@ -25,17 +25,26 @@ inline const char* CROSSFEED_UNIT_TEMPLATE =
     "[Install]\n"
     "WantedBy=default.target\n";
 
+inline std::string user_config_root() {
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) return std::string(xdg);
+    const char* home = std::getenv("HOME");
+    if (home && *home) return std::string(home) + "/.config";
+    return {};
+}
+
 inline std::string systemd_unit_path() {
-    return Config::get_config_dir().substr(0, Config::get_config_dir().find("/pipewire-crossfeed"))
-        + "/systemd/user/crossfeed.service";
+    const std::string root = user_config_root();
+    return root.empty() ? std::string() : root + "/systemd/user/crossfeed.service";
 }
 
 inline std::string autostart_desktop_path() {
-    return Config::get_config_dir().substr(0, Config::get_config_dir().find("/pipewire-crossfeed"))
-        + "/autostart/crossfeed.desktop";
+    const std::string root = user_config_root();
+    return root.empty() ? std::string() : root + "/autostart/crossfeed.desktop";
 }
 
 inline bool write_file_if(const std::string& path, const std::string& content) {
+    if (path.empty()) return false;
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
     if (ec) return false;
@@ -55,13 +64,17 @@ inline bool systemd_available() {
 
 inline bool service_installed() {
     if (!systemd_available()) return false;
+    const std::string path = systemd_unit_path();
+    if (path.empty()) return false;
     std::error_code ec;
-    return std::filesystem::exists(systemd_unit_path(), ec);
+    return std::filesystem::exists(path, ec);
 }
 
 inline bool autostart_enabled() {
+    const std::string path = autostart_desktop_path();
+    if (path.empty()) return false;
     std::error_code ec;
-    return std::filesystem::exists(autostart_desktop_path(), ec);
+    return std::filesystem::exists(path, ec);
 }
 
 } // namespace crossfeed

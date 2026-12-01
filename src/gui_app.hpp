@@ -48,19 +48,13 @@ namespace crossfeed {
 struct GuiEngineState {
     bool running = false;
     bool enabled = true;
-    bool advanced_effects = true;
     bool limiter = false;
-    bool legacy_voicing = true;
     bool passthrough = false;       // Engine reports unsupported-rate dry audio.
     float limiting_db = 0;
     float level_db = DEFAULT_LEVEL_DB;
     float freq_hz = DEFAULT_FREQ_HZ;
     float delay_us = DEFAULT_DELAY_US;
-    float phase_apf_hz = DEFAULT_PHASE_APF_HZ;
-    float center_trim_db = DEFAULT_CENTER_TRIM_DB;
-    float shadow_hz = DEFAULT_SHADOW_HZ;
     float preamp_db = 0;
-    bool comparison_available = true;
     bool slots[2] = {false, false};
     bool slot_active[2] = {false, false};
     FilterParams slot_params[2];
@@ -72,7 +66,6 @@ struct GuiEngineState {
     uint32_t sample_rate = 48000;
     uint32_t buffer_frames = 256;
     float reported_latency_ms = 0; // 0 = backend has nothing to report.
-    float match_rms_current = 0;   // Loudness-match phase-1 result.
 };
 
 class CrossfeedGuiApp {
@@ -82,6 +75,7 @@ public:
     GtkWidget* window = nullptr;
     GtkWidget* header_bar = nullptr;
     GtkWidget* master_switch = nullptr;
+    GtkWidget* enable_label = nullptr;
     GtkWidget* enable_box = nullptr;
     GtkWidget* main_stack = nullptr;
     GtkWidget* scrolled_window = nullptr;
@@ -97,30 +91,14 @@ public:
     GtkWidget* freq_scale = nullptr;
     GtkWidget* freq_spin = nullptr;
 
-    // Spatial effects controls
-    GtkWidget* tuning_stack = nullptr;
-    GtkWidget* workspace_switcher = nullptr;
-    const CrossfeedPreset* hovered_preset = nullptr;
-    GtkWidget* effects_switch = nullptr;
-    GtkWidget* effects_desc_label = nullptr;
-    GtkWidget* advanced_controls_box = nullptr;
-    GtkWidget* preset_desc_label = nullptr;
-
     GtkAdjustment* delay_adj = nullptr;
     GtkWidget* delay_scale = nullptr;
     GtkWidget* delay_spin = nullptr;
 
-    GtkAdjustment* phase_adj = nullptr;
-    GtkWidget* phase_scale = nullptr;
-    GtkWidget* phase_spin = nullptr;
-
-    GtkAdjustment* trim_adj = nullptr;
-    GtkWidget* trim_scale = nullptr;
-    GtkWidget* trim_spin = nullptr;
-
-    GtkAdjustment* shadow_adj = nullptr;
-    GtkWidget* shadow_scale = nullptr;
-    GtkWidget* shadow_spin = nullptr;
+    GtkWidget* tuning_stack = nullptr;
+    GtkWidget* workspace_switcher = nullptr;
+    const CrossfeedPreset* hovered_preset = nullptr;
+    GtkWidget* preset_desc_label = nullptr;
 
     // Status display widgets
     GtkWidget* status_dot_label = nullptr;
@@ -133,26 +111,23 @@ public:
 
     // Header menu and presets tracking
     GtkWidget* menu_button = nullptr;
-    GtkWidget* voicing_classic_ = nullptr;
-    GtkWidget* voicing_flat_ = nullptr;
     std::vector<std::pair<const CrossfeedPreset*, GtkWidget*>> preset_buttons;
     guint slider_ipc_timeout_id = 0;
 
-    // Update workers are owned and joined at destruction. The aliveness flag
-    // is shared with the idle payloads: it outlives the app object, so a
-    // callback queued before destruction can check it without reading freed
-    // memory (quit during a check must not become a use-after-free).
+    // Update workers are owned and joined at destruction.
     std::thread update_check_thread_;
     std::thread upgrade_thread_;
+    bool update_check_in_flight_ = false; // Main thread only.
+    bool upgrade_in_flight_ = false;      // Main thread only.
     std::shared_ptr<std::atomic<bool>> alive_flag_ = std::make_shared<std::atomic<bool>>(false);
     time_t binary_mtime_ = 0;
     ino_t binary_inode_ = 0;
     int binary_check_counter_ = 0;
+    bool update_banner_shown_ = false;
+    GtkWidget* update_banner_ = nullptr;
 
     // Engine bridge: socket I/O and engine subprocess control run on one
-    // worker; replies are marshalled back with a 20 ms drain timer. The GUI
-    // thread never blocks on the engine. Requests are FIFO so SET
-    // transactions and the polls that observe them stay ordered.
+    // worker; replies are marshalled back with a 20 ms drain timer.
     GuiBridge bridge_;
     bool poll_in_flight_ = false;         // Main thread only.
     bool engine_action_pending_ = false;  // Main thread only.
@@ -165,9 +140,6 @@ public:
     GtkWidget* apps_menu = nullptr;
     GtkWidget* autostart_check = nullptr;
     bool quit_keeps_engine = false;  // Set once when systemd owns the engine.
-    static bool systemd_available() {
-        return system("systemctl --user is-system-running >/dev/null 2>&1") == 0;
-    }
 
     ResponseGraph response_graph;
     CrossfeedDSP response_model; // GUI-owned; never shared with the engine.
@@ -200,18 +172,11 @@ public:
     GtkWidget* preamp_scale = nullptr;
     GtkWidget* preamp_spin = nullptr;
     FilterParams preview_slots[2];
-    // Manual loudness match: accumulate rms_out^2 over ~400 ms of METERS
-    // polls, per phase. Pure helpers keep the math unit-testable.
-    int match_phase = 0;              // 0 idle, 1 measuring current, 2 measuring slot.
-    double match_sum_sq = 0;
-    int match_polls = 0;
-    unsigned match_slot = 1;
-    GtkWidget* match_button = nullptr;
-    GtkWidget* match_status = nullptr;
 
     // Saved-preset library state (built and driven by src/ui/library.cpp).
     GtkWidget* library_combo = nullptr;
     GtkWidget* library_label = nullptr;
+    GtkWidget* library_preview_label = nullptr;
     GtkWidget* library_load_button = nullptr;
     std::vector<GtkWidget*> library_selection_actions;
     std::vector<UserPreset> user_presets;
@@ -229,16 +194,15 @@ public:
     void set_engine_action_pending(bool pending);
     static void parse_engine_state(const std::string& resp, GuiEngineState& out_state);
     static std::string format_friendly_sink_name(const std::string& raw);
-    static void on_upgrade_restart_response(GtkDialog* dlg, gint response, gpointer);
+    static std::string safe_release_url(const std::string& candidate);
+    void restart_after_upgrade();
     void start_engine();
     void stop_engine(bool wait_for_exit = true);
     void restart_engine();
     void send_current_params_to_engine();
     static gboolean on_slider_debounce_timeout(gpointer user_data);
     void update_preset_and_subtitle();
-    void apply_params(bool enabled, float level_db, float freq_hz,
-                      float delay_us, float phase_apf_hz, float center_trim_db,
-                      float shadow_hz, bool advanced_effects);
+    void apply_params(bool enabled, float level_db, float freq_hz, float delay_us);
     void reset_to_defaults();
     void toggle_enabled();
     void update_ui();
@@ -246,8 +210,6 @@ public:
     static gboolean on_poll_timer(gpointer user_data);
     static gboolean on_switch_state_set(GtkSwitch* sw, gboolean state, gpointer user_data);
     static void on_switch_changed(GObject* object, GParamSpec* spec, gpointer user_data);
-    static gboolean on_effects_state_set(GtkSwitch* sw, gboolean state, gpointer user_data);
-    static void on_effects_changed(GObject* object, GParamSpec* spec, gpointer user_data);
     void apply_current_ui_params(bool en);
     static void on_any_slider_changed(GtkAdjustment* adj, gpointer user_data);
     static void on_preset_button_clicked(GtkWidget* button, gpointer user_data);
@@ -282,7 +244,7 @@ public:
     static GtkWidget* make_card();
     static void install_style();
     static std::string format_step(double val, int digits);
-    static GtkWidget* responsive_grid();
+    static GtkWidget* responsive_grid(int max_columns = 2);
     GtkWidget* add_studio_tile(const char* title, const char* description, const char* unit,
                                double initial, double lower, double upper, double step, int digits,
                                GtkAdjustment*& adj, GtkWidget*& scale, GtkWidget*& spin, bool hero = false);
@@ -302,7 +264,8 @@ public:
     static gboolean on_window_key_press(GtkWidget* widget, GdkEventKey* event, gpointer user_data);
 
     // ---- src/ui/listening.cpp: A/B audition, meters, preferences ---------
-    static float match_db_delta(float rms_a, float rms_b);
+    static bool load_gui_bool(const char* key);
+    static bool save_gui_bool(const char* key, bool value);
     static bool load_comparison_preference();
     static bool save_comparison_preference(bool visible);
     static double gain_db(float gain);
@@ -313,12 +276,11 @@ public:
     void apply_meters(const std::string& resp);
     void start_meters_poll();
     void stop_meters_poll();
-    void match_begin(unsigned slot);
-    void match_feed(float rms_out);
     void update_listening();
     GtkWidget* build_listening();
 
     // ---- src/ui/library.cpp: saved user presets ---------------------------
+    void update_library_preview();
     void refresh_library(int selected = -1);
     bool save_library(const std::vector<UserPreset>& next, int selected = -1);
     std::string ask_preset_name(const char* title, const std::string& initial);
@@ -331,6 +293,7 @@ public:
     static gboolean on_preset_leave(GtkWidget* widget, GdkEventCrossing* event, gpointer data);
     static gboolean on_preset_focus(GtkWidget* widget, GdkEventFocus* event, gpointer data);
     static gboolean on_preset_blur(GtkWidget* widget, GdkEventFocus* event, gpointer data);
+    void update_response_summary();
     void update_response();
 };
 

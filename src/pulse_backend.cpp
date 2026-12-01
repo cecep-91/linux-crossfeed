@@ -24,7 +24,6 @@ struct ContextQuery {
     pa_mainloop_api* api = nullptr;
     std::string default_sink;
     std::vector<SinkDevice> sinks;
-    uint32_t loaded_module_index = PA_INVALID_INDEX;
     bool server_info_done = false;
     bool sink_list_done = false;
     bool done = false;
@@ -198,6 +197,16 @@ bool PulseBackend::load_null_sink() {
     return true;
 }
 
+static bool is_valid_sink_name(const std::string& name) {
+    if (name.empty() || name.length() > 256) return false;
+    for (char c : name) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (!std::isalnum(u) && c != '_' && c != '-' && c != '.' && c != ':' && c != ' ')
+            return false;
+    }
+    return true;
+}
+
 void PulseBackend::unload_null_sink() {
     if (null_sink_module_index_ == PA_INVALID_INDEX) return;
     auto is_self = [](const std::string& name) {
@@ -207,6 +216,10 @@ void PulseBackend::unload_null_sink() {
     std::string restore_sink = original_default_sink_;
     if (restore_sink.empty() || is_self(restore_sink)) {
         restore_sink = active_target_;
+    }
+    if (!restore_sink.empty() && !is_valid_sink_name(restore_sink)) {
+        std::cerr << "[crossfeed] Refusing to restore malformed sink name.\n";
+        restore_sink.clear();
     }
     if (!restore_sink.empty() && !is_self(restore_sink)) {
         // Restore only the streams this instance moved onto crossfeed; other
@@ -386,7 +399,7 @@ bool PulseBackend::run() {
     int blocks = 0;
     while (!stop_requested_.load()) {
         if (pa_simple_read(rec_stream_, in_buf.data(), bytes, &error) < 0) {
-            if (running_.load()) {
+            if (!stop_requested_.load()) {
                 std::cerr << "[crossfeed] Record error: " << pa_strerror(error) << std::endl;
             }
             break;
@@ -395,7 +408,7 @@ bool PulseBackend::run() {
         dsp_->process_interleaved(in_buf.data(), out_buf.data(), buffer_frames_);
 
         if (pa_simple_write(play_stream_, out_buf.data(), bytes, &error) < 0) {
-            if (running_.load()) {
+            if (!stop_requested_.load()) {
                 std::cerr << "[crossfeed] Playback error: " << pa_strerror(error) << std::endl;
             }
             break;

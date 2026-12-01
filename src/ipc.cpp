@@ -3,22 +3,47 @@
 #include "protocol.hpp"
 #include "version.hpp"
 #include <algorithm>
-#include <cmath>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <cerrno>
 #include <chrono>
-#include <thread>
-#include <iostream>
-#include <sstream>
+#include <cmath>
+#include <fcntl.h>
 #include <iomanip>
+#include <iostream>
+#include <locale>
+#include <poll.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
 
 namespace crossfeed {
+
+static bool parse_classic_float(const std::string& s, float& out) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (std::isspace(c)) return false;
+    }
+    std::istringstream iss(s);
+    iss.imbue(std::locale::classic());
+    double v = 0.0;
+    iss >> v;
+    if (iss.fail() || !iss.eof() || !std::isfinite(v)) return false;
+    out = static_cast<float>(v);
+    return std::isfinite(out);
+}
+
+static void sync_config_from_requested(ConfigState* config, const CrossfeedDSP* dsp) {
+    const auto req = dsp->get_requested_params();
+    config->enabled = req.enabled;
+    config->limiter = req.limiter;
+    config->level_db = req.level_db;
+    config->freq_hz = req.freq_hz;
+    config->delay_us = req.delay_us;
+    config->preamp_db = req.preamp_db;
+}
 
 IpcServer::IpcServer(CrossfeedDSP* dsp, AudioBackend* backend, ConfigState* config)
     : dsp_(dsp), backend_(backend), config_(config) {}
@@ -35,7 +60,6 @@ bool IpcServer::start(const std::string& socket_path) {
         return false;
     }
 
-    // Set non-blocking
     int flags = fcntl(server_fd_, F_GETFL, 0);
     fcntl(server_fd_, F_SETFL, flags | O_NONBLOCK);
 
@@ -43,11 +67,6 @@ bool IpcServer::start(const std::string& socket_path) {
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
 
-    // Claim the path by binding without unlinking first: bind is atomic, so
-    // of two engines launched in the same instant only one wins the socket
-    // instead of both proceeding to fight over the null sink's links. An
-    // existing path is reclaimed only after a probe rules out a live owner,
-    // so a stale socket from a crashed engine cannot strand the CLI either.
     if (bind(server_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
         bool claimed = false;
         if (errno == EADDRINUSE) {
@@ -106,19 +125,16 @@ void IpcServer::run_loop() {
         pfd.fd = server_fd_;
         pfd.events = POLLIN;
 
-        int ret = poll(&pfd, 1, 200); // 200ms timeout
+        int ret = poll(&pfd, 1, 200);
         if (ret > 0 && (pfd.revents & POLLIN)) {
             int client_fd = accept(server_fd_, nullptr, nullptr);
             if (client_fd >= 0) {
                 struct timeval tv{};
                 tv.tv_sec = 0;
-                tv.tv_usec = 500000; // 500ms timeout
+                tv.tv_usec = 500000;
                 setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-                // Line framing: a command is one line, capped at 4 KiB. The
-                // socket's receive timeout bounds a client that never sends
-                // the newline.
                 std::string request;
                 bool bad_request = false;
                 char buf[512];
@@ -156,15 +172,7 @@ void IpcServer::run_loop() {
 
 static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
     const auto params = dsp->get_params();
-    const auto* p = detect_active_preset(
-        params.level_db,
-        params.freq_hz,
-        params.delay_us,
-        params.phase_apf_hz,
-        params.center_trim_db,
-        params.shadow_hz,
-        params.advanced_effects
-    );
+    const auto* p = detect_active_preset(params.level_db, params.freq_hz, params.delay_us);
 
     const auto listening = dsp->get_listening_status();
     const double limiting_db =
@@ -172,6 +180,7 @@ static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
     FilterParams a, b;
     const bool slot_a = dsp->get_slot(0, a), slot_b = dsp->get_slot(1, b);
     std::ostringstream ss;
+    ss.imbue(std::locale::classic());
     ss << "{\n"
        << "  \"status\": \"" << (backend && backend->is_running() ? "running" : "stopped") << "\",\n"
        << "  \"enabled\": " << (params.enabled ? "true" : "false") << ",\n"
@@ -182,15 +191,7 @@ static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
        << "  \"freq_hz\": " << params.freq_hz << ",\n"
        << std::setprecision(1)
        << "  \"delay_us\": " << params.delay_us << ",\n"
-       << std::setprecision(0)
-       << "  \"phase_apf_hz\": " << params.phase_apf_hz << ",\n"
-       << std::setprecision(1)
-       << "  \"center_trim_db\": " << params.center_trim_db << ",\n"
-       << std::setprecision(0)
-       << "  \"shadow_hz\": " << params.shadow_hz << ",\n"
-       << "  \"advanced_effects\": " << (params.advanced_effects ? "true" : "false") << ",\n"
        << "  \"limiter\": " << (params.limiter ? "true" : "false") << ",\n"
-       << "  \"legacy_voicing\": " << (params.legacy_voicing ? "true" : "false") << ",\n"
        << "  \"backend\": \"" << protocol::escape(backend ? backend->get_backend_name() : "unknown") << "\",\n"
        << "  \"target\": \"" << protocol::escape(backend ? backend->get_active_target() : "") << "\",\n"
        << "  \"requested_target\": \"" << protocol::escape(backend ? backend->get_requested_target() : "") << "\",\n"
@@ -202,7 +203,6 @@ static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
        << "  \"latency_ms\": " << std::setprecision(2)
        << (backend ? backend->get_reported_latency_us() / 1000.0 : 0.0) << ",\n"
        << "  \"preamp_db\": " << params.preamp_db << ",\n"
-       << "  \"bypass_follows_trim\": true,\n"
        << "  \"slot_a\": " << (slot_a ? "true" : "false") << ",\n"
        << "  \"slot_b\": " << (slot_b ? "true" : "false") << ",\n"
        << "  \"slot_a_active\": " << (params.enabled && slot_a && CrossfeedDSP::same_sound(params, a) ? "true" : "false") << ",\n"
@@ -214,13 +214,7 @@ static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
            << "  \"slot_a_freq_hz\": " << a.freq_hz << ",\n"
            << std::setprecision(1)
            << "  \"slot_a_delay_us\": " << a.delay_us << ",\n"
-           << std::setprecision(0)
-           << "  \"slot_a_phase_apf_hz\": " << a.phase_apf_hz << ",\n"
-           << std::setprecision(1)
-           << "  \"slot_a_center_trim_db\": " << a.center_trim_db << ",\n"
-           << std::setprecision(0)
-           << "  \"slot_a_shadow_hz\": " << a.shadow_hz << ",\n"
-           << "  \"slot_a_advanced\": " << (a.advanced_effects ? "true" : "false") << ",\n";
+           << "  \"slot_a_limiter\": " << (a.limiter ? "true" : "false") << ",\n";
     }
     if (slot_b) {
         ss << std::fixed << std::setprecision(1)
@@ -229,13 +223,7 @@ static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
            << "  \"slot_b_freq_hz\": " << b.freq_hz << ",\n"
            << std::setprecision(1)
            << "  \"slot_b_delay_us\": " << b.delay_us << ",\n"
-           << std::setprecision(0)
-           << "  \"slot_b_phase_apf_hz\": " << b.phase_apf_hz << ",\n"
-           << std::setprecision(1)
-           << "  \"slot_b_center_trim_db\": " << b.center_trim_db << ",\n"
-           << std::setprecision(0)
-           << "  \"slot_b_shadow_hz\": " << b.shadow_hz << ",\n"
-           << "  \"slot_b_advanced\": " << (b.advanced_effects ? "true" : "false") << ",\n";
+           << "  \"slot_b_limiter\": " << (b.limiter ? "true" : "false") << ",\n";
     }
     ss << std::setprecision(6)
        << "  \"input_peak\": " << listening.input_peak << ",\n"
@@ -254,6 +242,7 @@ static std::string build_status_json(CrossfeedDSP* dsp, AudioBackend* backend) {
 std::string IpcServer::handle_command(const std::string& cmd) {
     if (cmd == "HELLO") {
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
         ss << "{\"proto\":1,\"engine\":\"" << CROSSFEED_VERSION_STRING << "\"}";
         return ss.str();
     }
@@ -261,7 +250,7 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         return build_status_json(dsp_, backend_);
     } else if (cmd == "TOGGLE") {
         dsp_->set_enabled(!dsp_->is_enabled());
-        config_->enabled = dsp_->is_enabled(); // Persist what the engine holds.
+        config_->enabled = dsp_->is_enabled();
         Config::save_state(*config_);
         return build_status_json(dsp_, backend_);
     } else if (cmd == "ON") {
@@ -282,30 +271,20 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         if (p) {
             const auto old = dsp_->get_params();
             if (!dsp_->set_all_params(old.sample_rate, p->level_db, p->freq_hz,
-                p->delay_us, p->phase_apf_hz, p->center_trim_db, p->shadow_hz, true, old.enabled, old.limiter, old.legacy_voicing))
+                                      p->delay_us, old.enabled, old.limiter))
                 return "{\"error\":\"invalid_parameters\"}";
-            const auto applied = dsp_->get_params();
-            config_->level_db = applied.level_db;
-            config_->freq_hz = applied.freq_hz;
-            config_->delay_us = applied.delay_us;
-            config_->phase_apf_hz = applied.phase_apf_hz;
-            config_->center_trim_db = applied.center_trim_db;
-            config_->shadow_hz = applied.shadow_hz;
-            config_->advanced_effects = applied.advanced_effects;
-            config_->limiter = applied.limiter;
-            config_->legacy_voicing = applied.legacy_voicing;
+            sync_config_from_requested(config_, dsp_);
             Config::save_state(*config_);
             return build_status_json(dsp_, backend_);
         } else {
             return "{\"error\": \"unknown_preset\"}";
         }
     } else if (cmd.rfind("SET ", 0) == 0) {
-        // Parse the entire transaction first. Invalid input must not partially
-        // update DSP, saved settings, or a preset's coefficient snapshot.
-        // Base the transaction on pristine requested values so a temporary
-        // rate ceiling clamp never permanently overwrites the user's target.
+        // Parse the entire transaction first against pristine requested values
+        // so a temporary rate clamp never permanently overwrites user targets.
         auto params = dsp_->get_requested_params();
         std::istringstream iss(cmd.substr(4));
+        iss.imbue(std::locale::classic());
         std::string token;
         bool changed = false;
         while (iss >> token) {
@@ -316,27 +295,17 @@ std::string IpcServer::handle_command(const std::string& cmd) {
             if (k == "level" || k == "level_db") field = &params.level_db;
             else if (k == "freq" || k == "freq_hz") field = &params.freq_hz;
             else if (k == "delay" || k == "delay_us") field = &params.delay_us;
-            else if (k == "phase" || k == "phase_apf_hz" || k == "phase_hz") field = &params.phase_apf_hz;
-            else if (k == "trim" || k == "center_trim_db" || k == "trim_db") field = &params.center_trim_db;
             else if (k == "preamp" || k == "preamp_db") field = &params.preamp_db;
-            else if (k == "shadow" || k == "shadow_hz") field = &params.shadow_hz;
             if (field) {
-                try {
-                    size_t end = 0;
-                    const float value = std::stof(v, &end);
-                    if (end != v.size() || !std::isfinite(value)) return "{\"error\":\"invalid_number\"}";
-                    *field = value;
-                } catch (...) { return "{\"error\":\"invalid_number\"}"; }
+                float value = 0.0f;
+                if (!parse_classic_float(v, value)) return "{\"error\":\"invalid_number\"}";
+                *field = value;
             } else {
                 const bool yes = v == "true" || v == "1" || v == "on";
                 const bool no = v == "false" || v == "0" || v == "off";
                 if (!yes && !no) return "{\"error\":\"invalid_boolean\"}";
                 if (k == "enabled") params.enabled = yes;
-                else if (k == "advanced" || k == "advanced_effects" || k == "effects") params.advanced_effects = yes;
-                else if (k == "pure" || k == "pure_crossfeed") params.advanced_effects = !yes;
                 else if (k == "limiter" || k == "safety") params.limiter = yes;
-                else if (k == "legacy" || k == "legacy_voicing") params.legacy_voicing = yes;
-                else if (k == "flat" || k == "flat_mono") params.legacy_voicing = !yes;
                 else return "{\"error\":\"unknown_parameter\"}";
             }
             changed = true;
@@ -344,18 +313,7 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         if (changed) {
             if (!dsp_->set_snapshot(params))
                 return "{\"error\":\"invalid_parameters\"}";
-            params = dsp_->get_params();
-            config_->enabled = params.enabled;
-            config_->advanced_effects = params.advanced_effects;
-            config_->limiter = params.limiter;
-            config_->legacy_voicing = params.legacy_voicing;
-            config_->level_db = params.level_db;
-            config_->freq_hz = params.freq_hz;
-            config_->delay_us = params.delay_us;
-            config_->phase_apf_hz = params.phase_apf_hz;
-            config_->center_trim_db = params.center_trim_db;
-            config_->shadow_hz = params.shadow_hz;
-            config_->preamp_db = params.preamp_db;
+            sync_config_from_requested(config_, dsp_);
             Config::save_state(*config_);
         }
         return build_status_json(dsp_, backend_);
@@ -365,23 +323,15 @@ std::string IpcServer::handle_command(const std::string& cmd) {
     } else if (cmd == "AB A" || cmd == "AB B" || cmd == "AB DRY") {
         if (cmd == "AB DRY") dsp_->set_enabled(false);
         else if (!dsp_->recall_slot(cmd.back() == 'A' ? 0 : 1)) return "{\"error\":\"empty_slot\"}";
-        const auto p = dsp_->get_params();
-        config_->enabled = p.enabled; config_->advanced_effects = p.advanced_effects;
-        config_->level_db = p.level_db; config_->freq_hz = p.freq_hz;
-        config_->delay_us = p.delay_us; config_->phase_apf_hz = p.phase_apf_hz;
-        config_->center_trim_db = p.center_trim_db; config_->shadow_hz = p.shadow_hz;
-        // The slot restores limiter and voicing too; persist everything the
-        // recall applied so a restart agrees with what was heard.
-        config_->limiter = p.limiter; config_->legacy_voicing = p.legacy_voicing;
+        sync_config_from_requested(config_, dsp_);
         Config::save_state(*config_);
         return build_status_json(dsp_, backend_);
     } else if (cmd == "METERS") {
-        // One compact line for the fast meter poll; per-channel peaks. The
-        // decaying envelopes and RMS feed the comparison card's loudness match.
         const auto m = dsp_->get_listening_status();
         const double gr_db =
             m.limiter_gain < 1.0f ? -20.0 * std::log10(static_cast<double>(m.limiter_gain)) : 0.0;
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
         ss << std::fixed << std::setprecision(4)
            << "{\"in_l\":" << m.in_l << ",\"in_r\":" << m.in_r
            << ",\"out_l\":" << m.out_l << ",\"out_r\":" << m.out_r
@@ -401,6 +351,7 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         return build_status_json(dsp_, backend_);
     } else if (cmd == "SINKS") {
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
         ss << "{\"sinks\": [";
         if (backend_) {
             auto sinks = backend_->list_sinks();
@@ -425,13 +376,11 @@ std::string IpcServer::handle_command(const std::string& cmd) {
             return "{\"error\":\"failed_to_set_target\"}";
         }
     } else if (cmd == "STOP") {
-        // stop() only requests cancellation. The processing owner tears down;
-        // ipc.stop() joins this thread after it has sent the response.
         if (stop_callback_) stop_callback_();
         return "{\"status\":\"stopping\"}";
     } else if (cmd == "APPS") {
-        // (name, excluded) pairs for every routed application.
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
         ss << "{\"apps\": [";
         if (backend_) {
             const auto apps = backend_->app_statuses();
@@ -447,8 +396,7 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         const bool exclude = cmd.rfind("EXCLUDE ", 0) == 0;
         std::string name = cmd.substr(8);
         while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.erase(name.begin());
-        if (name.empty() || name.size() > 64 ||
-            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.+()") != std::string::npos)
+        if (!Config::is_valid_app_name(name))
             return "{\"error\":\"invalid_app_name\"}";
         auto& apps = config_->excluded_apps;
         apps.erase(std::remove(apps.begin(), apps.end(), name), apps.end());
@@ -456,7 +404,8 @@ std::string IpcServer::handle_command(const std::string& cmd) {
         if (backend_) backend_->set_excluded_apps(apps);
         Config::save_state(*config_);
         std::ostringstream ss;
-        ss << "{\"excluded\": ["; // Echo the persisted list.
+        ss.imbue(std::locale::classic());
+        ss << "{\"excluded\": [";
         for (size_t i = 0; i < apps.size(); ++i) {
             if (i) ss << ", ";
             ss << "\"" << protocol::escape(apps[i]) << "\"";
@@ -476,7 +425,7 @@ bool IpcClient::send_command(const std::string& socket_path, const std::string& 
 
     struct timeval tv{};
     tv.tv_sec = 0;
-    tv.tv_usec = 300000; // 300ms timeout
+    tv.tv_usec = 300000;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 

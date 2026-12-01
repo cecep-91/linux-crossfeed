@@ -1,12 +1,31 @@
 #include "protocol.hpp"
 
+#include <clocale>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 
 namespace crossfeed::protocol {
 
 namespace {
+
+locale_t classic_c_locale() {
+    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    return loc;
+}
+
+double parse_classic_double(const char* text) {
+    if (locale_t loc = classic_c_locale()) {
+        return strtod_l(text, nullptr, loc);
+    }
+    std::istringstream iss(text);
+    iss.imbue(std::locale::classic());
+    double v = 0.0;
+    iss >> v;
+    return v;
+}
 
 struct Cursor {
     const char* p;
@@ -17,7 +36,7 @@ void skip_ws(Cursor& c) {
     while (c.p < c.end && (*c.p == ' ' || *c.p == '\t' || *c.p == '\n' || *c.p == '\r')) ++c.p;
 }
 
-bool parse_value(Cursor& c, Json& out);
+bool parse_value(Cursor& c, Json& out, int depth = 0);
 
 void append_utf8(std::string& target, unsigned codepoint) {
     if (codepoint > 0x10FFFF) codepoint = 0xFFFD;
@@ -111,9 +130,7 @@ bool parse_number(Cursor& c, double& out) {
     } else {
         return false;
     }
-    bool fraction = false;
     if (c.p < c.end && *c.p == '.') {
-        fraction = true;
         ++c.p;
         if (c.p >= c.end || *c.p < '0' || *c.p > '9') return false;
         while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p;
@@ -125,12 +142,14 @@ bool parse_number(Cursor& c, double& out) {
         while (c.p < c.end && *c.p >= '0' && *c.p <= '9') ++c.p;
     }
     const std::string text(start, c.p);
-    out = std::strtod(text.c_str(), nullptr);
-    if (!fraction && !std::isfinite(out)) return false;
+    out = parse_classic_double(text.c_str());
+    if (!std::isfinite(out)) return false;
     return true;
 }
 
-bool parse_value(Cursor& c, Json& out) {
+bool parse_value(Cursor& c, Json& out, int depth) {
+    constexpr int kMaxDepth = 64;
+    if (depth > kMaxDepth) return false;
     skip_ws(c);
     if (c.p >= c.end) return false;
     const char ch = *c.p;
@@ -151,7 +170,7 @@ bool parse_value(Cursor& c, Json& out) {
             if (c.p >= c.end || *c.p != ':') return false;
             ++c.p;
             Json value;
-            if (!parse_value(c, value)) return false;
+            if (!parse_value(c, value, depth + 1)) return false;
             out.object.emplace_back(std::move(key), std::move(value));
             skip_ws(c);
             if (c.p >= c.end) return false;
@@ -177,7 +196,7 @@ bool parse_value(Cursor& c, Json& out) {
         }
         while (true) {
             Json value;
-            if (!parse_value(c, value)) return false;
+            if (!parse_value(c, value, depth + 1)) return false;
             out.array.push_back(std::move(value));
             skip_ws(c);
             if (c.p >= c.end) return false;
@@ -232,26 +251,37 @@ void dump_number(double value, std::string& out) {
         out += "null"; // JSON cannot carry NaN or infinities.
         return;
     }
-    char buffer[512];
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
     // Prefer plain decimal notation: integral values without a fraction,
     // then fixed precision until the value round-trips.
-    if (value == static_cast<double>(static_cast<long long>(value)) && std::fabs(value) < 1e15) {
-        std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(value));
-        out += buffer;
+    if (std::fabs(value) < 1e15 && value == static_cast<double>(static_cast<long long>(value))) {
+        ss << static_cast<long long>(value);
+        out += ss.str();
         return;
     }
+    std::string formatted;
+    ss << std::fixed;
     for (int precision = 1; precision <= 60; ++precision) {
-        std::snprintf(buffer, sizeof(buffer), "%.*f", precision, value);
-        if (std::strtod(buffer, nullptr) == value) break;
+        ss.str("");
+        ss.clear();
+        ss << std::setprecision(precision) << value;
+        formatted = ss.str();
+        if (parse_classic_double(formatted.c_str()) == value) break;
     }
-    if (std::strtod(buffer, nullptr) != value) {
-        // Extreme magnitudes only: fall back to scientific notation.
+    if (parse_classic_double(formatted.c_str()) != value) {
+        // Extreme magnitudes only: fall back to general notation.
+        std::ostringstream gs;
+        gs.imbue(std::locale::classic());
         for (int precision = 1; precision <= 17; ++precision) {
-            std::snprintf(buffer, sizeof(buffer), "%.*g", precision, value);
-            if (std::strtod(buffer, nullptr) == value) break;
+            gs.str("");
+            gs.clear();
+            gs << std::setprecision(precision) << value;
+            formatted = gs.str();
+            if (parse_classic_double(formatted.c_str()) == value) break;
         }
     }
-    out += buffer;
+    out += formatted;
 }
 
 void dump_value(const Json& value, std::string& out) {

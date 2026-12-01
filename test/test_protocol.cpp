@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <locale>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -62,6 +63,7 @@ static void test_malformed() {
         "\"raw\nnewline\"", "01",     "-",           "1.",          "1e",
         ".5",          "+1",          "1 2",         "{\"a\" 1}",   "[}]", "{]",
         "NaN",         "Infinity",   "-Infinity",   "\"\\u12\"",
+        "1.0e500",     "-1.0e500",   "1e500",
     };
     for (const char* text : bad) {
         assert(!parse(text, doc));
@@ -95,6 +97,46 @@ static void test_golden_status() {
     assert(doc.flag("limiter"));
     assert(doc.numeric("sample_rate") == 48000);
     assert(doc.find("slot_a_level_db") != nullptr);
+    assert(doc.find("slot_a_limiter") != nullptr);
+}
+
+struct CommaDecimalFacet : std::numpunct<char> {
+    char do_decimal_point() const override { return ','; }
+};
+
+static void test_comma_locale_independence() {
+    const std::locale prev = std::locale::global(std::locale(std::locale::classic(), new CommaDecimalFacet()));
+    Json doc;
+    doc.type = Json::Type::Object;
+    doc.object.emplace_back("level_db", Json::make_number(-9.5));
+    doc.object.emplace_back("freq_hz", Json::make_number(650.25));
+    doc.object.emplace_back("delay_us", Json::make_number(0.0));
+    const std::string encoded = dump(doc);
+    assert(encoded == "{\"level_db\":-9.5,\"freq_hz\":650.25,\"delay_us\":0}");
+    Json parsed;
+    assert(parse(encoded, parsed));
+    assert(parsed.numeric("level_db") == -9.5);
+    assert(parsed.numeric("freq_hz") == 650.25);
+    std::locale::global(prev);
+}
+
+static void test_depth_and_large_numbers() {
+    Json doc;
+    const std::string ok_deep = std::string(32, '[') + "1" + std::string(32, ']');
+    assert(parse(ok_deep, doc));
+
+    const std::string too_deep = std::string(200, '[') + "1" + std::string(200, ']');
+    assert(!parse(too_deep, doc));
+
+    const std::string huge_deep = std::string(100000, '[');
+    assert(!parse(huge_deep, doc));
+
+    for (double big : {1e30, -1e300}) {
+        const std::string encoded = dump(Json::make_number(big));
+        Json parsed;
+        assert(parse(encoded, parsed) && parsed.type == Json::Type::Number);
+        assert(std::isfinite(parsed.number) && parsed.number == big);
+    }
 }
 
 int main() {
@@ -103,6 +145,8 @@ int main() {
     test_malformed();
     test_surrogate_pair();
     test_golden_status();
-    std::cout << "PASS: strict JSON codec round-trips, escapes, nesting, malformed input, and the golden STATUS fixture.\n";
+    test_comma_locale_independence();
+    test_depth_and_large_numbers();
+    std::cout << "PASS: strict JSON codec round-trips, escapes, nesting, malformed input, locale safety, and the golden STATUS fixture.\n";
     return 0;
 }

@@ -130,7 +130,7 @@ test-rt: bin/test_rt
 test-cli: $(TARGET)
 	python3 test/test_cli.py
 
-bin/test_pipewire_routing: test/pipewire_routing_driver.cpp src/pipewire_backend.cpp src/pipewire_backend.hpp src/audio_backend.hpp src/dsp.cpp src/dsp.hpp src/protocol.cpp src/protocol.hpp Makefile | bin
+bin/test_pipewire_routing: test/pipewire_routing_driver.cpp src/pipewire_backend.cpp src/pipewire_backend.hpp src/app_routing.hpp src/audio_backend.hpp src/dsp.cpp src/dsp.hpp src/protocol.cpp src/protocol.hpp Makefile | bin
 	$(CXX) $(CXXFLAGS) $(PW_CFLAGS) $(LDFLAGS) -Isrc test/pipewire_routing_driver.cpp src/pipewire_backend.cpp src/dsp.cpp src/protocol.cpp $(PW_LIBS) -o $@
 
 bin/test_pulse_routing: test/pulse_routing_driver.cpp src/pulse_backend.cpp src/pulse_backend.hpp src/audio_backend.hpp src/dsp.cpp src/dsp.hpp Makefile | bin
@@ -161,10 +161,14 @@ bin/test_dsp_sanitize: $(TEST_SRCS) $(wildcard src/*.hpp) Makefile | bin
 bin/test_ipc_sanitize: test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp $(wildcard src/*.hpp) Makefile | bin
 	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -Isrc test/test_ipc.cpp src/ipc.cpp src/dsp.cpp src/config.cpp src/protocol.cpp -o $@
 
-test-sanitize: bin/test_dsp_sanitize bin/test_ipc_sanitize bin/test_listening_sanitize
+bin/test_protocol_sanitize: test/test_protocol.cpp src/protocol.cpp src/protocol.hpp Makefile | bin
+	$(CXX) -O1 -g -std=c++17 -Wall -Wextra -pthread -fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -Isrc test/test_protocol.cpp src/protocol.cpp -o $@
+
+test-sanitize: bin/test_dsp_sanitize bin/test_ipc_sanitize bin/test_listening_sanitize bin/test_protocol_sanitize
 	./bin/test_dsp_sanitize
 	./bin/test_ipc_sanitize
 	./bin/test_listening_sanitize
+	./bin/test_protocol_sanitize
 
 bench: $(TARGET)
 	./$(TARGET) bench

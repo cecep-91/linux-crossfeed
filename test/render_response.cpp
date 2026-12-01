@@ -15,15 +15,15 @@ int main() {
         if (!first) std::cout << ',';
         first = false;
         std::cout << "{\"id\":\"" << p.id << "\",\"name\":\"" << p.name << "\",\"modes\":[";
-        for (bool advanced : {false, true}) {
-            if (advanced) std::cout << ',';
+        for (int idx = 0; idx < 2; ++idx) {
+            if (idx) std::cout << ',';
+            const float delay = idx == 0 ? p.delay_us : (p.delay_us > 0.f ? 0.f : 280.f);
             crossfeed::CrossfeedDSP dsp;
-            dsp.set_all_params(rate, p.level_db, p.freq_hz, p.delay_us, p.phase_apf_hz,
-                               p.center_trim_db, p.shadow_hz, advanced, true);
+            dsp.set_all_params(rate, p.level_db, p.freq_hz, delay, true);
             std::vector<float> input(frames * 2, 0.f), output(input.size());
             input[0] = 1.f;
             dsp.process_interleaved(input.data(), output.data(), frames);
-            std::cout << "{\"name\":\"" << (advanced ? "Advanced" : "Pure") << "\",\"points\":[";
+            std::cout << "{\"name\":\"" << (idx == 0 ? "Preset" : (delay > 0.f ? "+280 us" : "0 us")) << "\",\"points\":[";
             for (int point = 0; point <= 160; ++point) {
                 if (point) std::cout << ',';
                 const double f = point == 0 ? 0. : 20. * std::pow(1000., (point - 1) / 159.);

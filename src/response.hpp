@@ -6,7 +6,7 @@
 namespace crossfeed {
 
 // Steady-state response of a prepared DSP snapshot. For display/analysis on
-// control threads only; includes the actual linear fractional-delay response.
+// control threads only; includes the actual fractional-delay response.
 struct StereoResponse {
     std::complex<double> direct;
     std::complex<double> cross;
@@ -26,16 +26,16 @@ struct StereoResponse {
 };
 
 inline StereoResponse response_at(const FilterParams& p, double frequency) {
-    if (!p.enabled) return {{p.preamp_linear * (p.advanced_effects ? p.trim_linear : 1.0f), 0.0}, {0.0, 0.0}};
+    if (!p.enabled) return {{double(p.preamp_linear), 0.0}, {0.0, 0.0}};
     const double omega = 6.28318530717958647692 * frequency / p.sample_rate;
     const auto z = std::polar(1.0, -omega);
-    const auto biquad = [&](const BiquadCoeffs& c) {
-        return (double(c.b0) + double(c.b1) * z + double(c.b2) * z * z) /
-               (1.0 + double(c.a1) * z + double(c.a2) * z * z);
-    };
-    StereoResponse response{biquad(p.dir_coeffs), double(p.cross_gain) * biquad(p.cross_coeffs)};
-    if (p.advanced_effects) {
-        const double delay = p.delay_samples <= 0.001f ? 0.0 : p.delay_samples;
+    const auto& c = p.cross_coeffs;
+    const auto lp = (double(c.b0) + double(c.b1) * z) / (1.0 + double(c.a1) * z);
+    const auto k_lp = double(p.cross_gain) * lp;
+
+    std::complex<double> delay_filter{1.0, 0.0};
+    if (p.delay_samples > 0.001f) {
+        const double delay = p.delay_samples;
         const double integral = std::floor(delay), fraction = delay - integral;
         std::complex<double> frac_filter;
         if (integral < 1.0) {
@@ -48,11 +48,10 @@ inline StereoResponse response_at(const FilterParams& p, double frequency) {
             const double h_2 = 0.5 * f * f * f - 0.5 * f * f;
             frac_filter = h_minus1 * std::conj(z) + h_0 + h_1 * z + h_2 * z * z;
         }
-        response.cross *= biquad(p.shadow_coeffs) * biquad(p.apf_coeffs) *
-                          std::polar(1.0, -omega * integral) * frac_filter;
-        response.direct *= p.trim_linear;
-        response.cross *= p.trim_linear;
+        delay_filter = std::polar(1.0, -omega * integral) * frac_filter;
     }
+
+    StereoResponse response{1.0 - k_lp, k_lp * delay_filter};
     response.direct *= p.preamp_linear;
     response.cross *= p.preamp_linear;
     return response;

@@ -27,8 +27,10 @@ public:
 
     // Real-time interactive cursor state
     bool is_hovering = false;
+    bool hovering_crossover = false;
     bool dragging_crossover = false;
     std::function<void(double frequency)> crossover_callback = nullptr;
+    const char* last_cursor_ = nullptr;
     double hover_x = -1.0;
     double hover_y = -1.0;
     std::function<void(double freq, double mono, double side, double phase, double delay)> hover_callback = nullptr;
@@ -122,21 +124,29 @@ private:
         GdkRGBA fg, accent, background;
         gtk_style_context_get_color(style, GTK_STATE_FLAG_NORMAL, &fg);
         if (!gtk_style_context_lookup_color(style, "theme_selected_bg_color", &accent)) accent = fg;
+        double bg_lum = 0.1;
+        const auto luminance = [](const GdkRGBA& c) {
+            const auto linear = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
+            return 0.2126 * linear(c.red) + 0.7152 * linear(c.green) + 0.0722 * linear(c.blue);
+        };
         // Selection backgrounds can be too dark to use as a thin line on dark
         // themes. Move toward the theme foreground until contrast reaches 3:1.
         if (gtk_style_context_lookup_color(style, "theme_base_color", &background)) {
-            const auto luminance = [](const GdkRGBA& c) {
-                const auto linear = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
-                return 0.2126 * linear(c.red) + 0.7152 * linear(c.green) + 0.0722 * linear(c.blue);
-            };
+            bg_lum = luminance(background);
             for (int i = 0; i < 12; ++i) {
-                const double a = luminance(accent), b = luminance(background);
-                if ((std::max(a, b) + 0.05) / (std::min(a, b) + 0.05) >= 3.0) break;
+                const double a = luminance(accent);
+                if ((std::max(a, bg_lum) + 0.05) / (std::min(a, bg_lum) + 0.05) >= 3.0) break;
                 accent.red += 0.15 * (fg.red - accent.red);
                 accent.green += 0.15 * (fg.green - accent.green);
                 accent.blue += 0.15 * (fg.blue - accent.blue);
             }
+        } else {
+            background = {bg_lum, bg_lum, bg_lum, 1.0};
         }
+        // Theme-adaptive preview curve color for >=4.5:1 contrast on both light and dark surfaces.
+        const GdkRGBA ghost_col = (bg_lum >= 0.35)
+            ? GdkRGBA{0.0, 0.45, 0.62, 1.0}
+            : GdkRGBA{0.0, 0.85, 1.0, 1.0};
         const auto x = [&](double f) { return left + std::log(f / 20.0) / std::log(graph.upper_frequency / 20.0) * plot_width; };
         const auto y = [&](double db) { return top + (graph.upper_db - db) / (graph.upper_db - graph.lower_db) * plot_height; };
         const auto ink = [&](const GdkRGBA& c, double alpha) { cairo_set_source_rgba(cr, c.red, c.green, c.blue, alpha); };
@@ -154,13 +164,13 @@ private:
         }
         if (graph.has_ghost && plot_width >= 340) {
             const double lx = left + 280;
-            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 1.0);
+            ink(ghost_col, 1.0);
             const double gdash[] = {4, 3};
             cairo_set_dash(cr, gdash, 2, 0);
             cairo_set_line_width(cr, 2.2);
             cairo_move_to(cr, lx, 10); cairo_line_to(cr, lx + 22, 10); cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
-            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.95);
+            ink(ghost_col, 0.95);
             text(w, cr, graph.ghost_label.c_str(), lx + 30, 10);
         }
         const double db_step = graph.lower_db < -24 ? 12 : 6;
@@ -169,7 +179,7 @@ private:
             cairo_set_line_width(cr, 1);
             cairo_move_to(cr, left, y(db)); cairo_line_to(cr, width - right, y(db)); cairo_stroke(cr);
             char label[32]; std::snprintf(label, sizeof(label), "%.0f dB", db);
-            ink(fg, 0.7); text(w, cr, label, left - 9, y(db), 1);
+            ink(fg, 0.72); text(w, cr, label, left - 9, y(db), 1);
         }
         const double frequencies[] = {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000};
         double last_label = -100;
@@ -182,14 +192,31 @@ private:
             char label[24];
             if (f >= 1000) std::snprintf(label, sizeof(label), "%.0fk", f / 1000);
             else std::snprintf(label, sizeof(label), "%.0f", f);
-            ink(fg, 0.7); text(w, cr, label, fx, height - 10, 0.5);
+            ink(fg, 0.72); text(w, cr, label, fx, height - 10, 0.5);
             last_label = fx;
         }
         cairo_save(cr);
         cairo_rectangle(cr, left, top, plot_width, plot_height); cairo_clip(cr);
+        // Subtle shaded blend zone between Mono and Side highlights low-frequency crossfeed separation.
+        if (graph.params.enabled) {
+            cairo_new_path(cr);
+            for (size_t i = 0; i < graph.points.size(); ++i) {
+                const double px = x(graph.points[i].frequency);
+                const double py = y(graph.points[i].mono);
+                if (i == 0) cairo_move_to(cr, px, py);
+                else cairo_line_to(cr, px, py);
+            }
+            for (size_t i = graph.points.size(); i > 0; --i) {
+                const auto& pt = graph.points[i - 1];
+                cairo_line_to(cr, x(pt.frequency), y(pt.side));
+            }
+            cairo_close_path(cr);
+            ink(accent, graph.has_ghost ? 0.04 : 0.11);
+            cairo_fill(cr);
+        }
         // Draw active curves first (dimmed when hovering preview)
         const double active_mono_alpha = graph.has_ghost ? 0.35 : 1.0;
-        const double active_side_alpha = graph.has_ghost ? 0.20 : 0.65;
+        const double active_side_alpha = graph.has_ghost ? 0.22 : 0.72;
         for (int series : {1, 0}) {
             ink(series == 0 ? accent : fg, series == 0 ? active_mono_alpha : active_side_alpha);
             cairo_set_line_width(cr, series == 0 ? 2.5 : 1.8);
@@ -204,10 +231,9 @@ private:
             cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
         }
-        // Draw preview/ghost curves on top in vibrant electric cyan!
+        // Draw theme-contrasting preview/ghost curves on top.
         if (graph.has_ghost) {
-            // Preview Mono
-            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.95);
+            ink(ghost_col, 0.96);
             cairo_set_line_width(cr, 2.4);
             const double ghost_dash_mono[] = {5, 3};
             cairo_set_dash(cr, ghost_dash_mono, 2, 0);
@@ -219,8 +245,7 @@ private:
             }
             cairo_stroke(cr);
 
-            // Preview Side
-            cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.55);
+            ink(ghost_col, 0.58);
             cairo_set_line_width(cr, 1.6);
             const double ghost_dash_side[] = {3, 3};
             cairo_set_dash(cr, ghost_dash_side, 2, 0);
@@ -235,14 +260,48 @@ private:
         }
         // Crossover handle edits the same adjustment as the native slider.
         const double cutoff_x = x(graph.params.freq_hz);
-        ink(accent, graph.dragging_crossover ? 0.85 : 0.35);
-        cairo_set_line_width(cr, 1);
+        const bool marker_hot = graph.hovering_crossover || graph.dragging_crossover;
+        ink(accent, marker_hot ? 0.85 : 0.38);
+        cairo_set_line_width(cr, marker_hot ? 1.5 : 1.0);
         cairo_set_dash(cr, nullptr, 0, 0);
         cairo_move_to(cr, cutoff_x, top); cairo_line_to(cr, cutoff_x, height - bottom);
         cairo_stroke(cr);
-        ink(accent, 1);
-        cairo_arc(cr, cutoff_x, top + 7, graph.dragging_crossover ? 7 : 5, 0, 6.2831853);
-        cairo_fill(cr);
+        if (marker_hot) {
+            ink(accent, 0.24);
+            cairo_arc(cr, cutoff_x, top + 8, graph.dragging_crossover ? 11 : 10, 0, 6.2831853);
+            cairo_fill(cr);
+        }
+        ink(accent, 1.0);
+        cairo_arc(cr, cutoff_x, top + 8, graph.dragging_crossover ? 6.5 : (graph.hovering_crossover ? 6 : 5), 0, 6.2831853);
+        cairo_fill_preserve(cr);
+        ink(background, 0.90);
+        cairo_set_line_width(cr, 1.5);
+        cairo_stroke(cr);
+        if (marker_hot) {
+            char fpill[24];
+            std::snprintf(fpill, sizeof(fpill), "%.0f Hz", graph.params.freq_hz);
+            PangoLayout* fl = gtk_widget_create_pango_layout(w, fpill);
+            PangoAttrList* fa = pango_attr_list_new();
+            pango_attr_list_insert(fa, pango_attr_scale_new(0.82));
+            pango_attr_list_insert(fa, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+            pango_layout_set_attributes(fl, fa);
+            int tw = 0, th = 0;
+            pango_layout_get_pixel_size(fl, &tw, &th);
+            const bool flip_left = (cutoff_x + tw + 22 > width - right);
+            const double px = flip_left ? cutoff_x - tw - 18 : cutoff_x + 12;
+            const double py = top + 2;
+            ink(background, 0.90);
+            rounded_rect(cr, px - 5, py, tw + 10, th + 4, 6);
+            cairo_fill_preserve(cr);
+            ink(accent, 0.55);
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
+            ink(fg, 0.95);
+            cairo_move_to(cr, px, py + 2);
+            pango_cairo_show_layout(cr, fl);
+            pango_attr_list_unref(fa);
+            g_object_unref(fl);
+        }
         // Interactive hover crosshair & intersection markers
         if (graph.is_hovering && graph.hover_x >= left && graph.hover_x <= width - right) {
             const double hf = 20.0 * std::pow(graph.upper_frequency / 20.0,
@@ -270,7 +329,7 @@ private:
         }
         cairo_restore(cr);
 
-        // Floating HUD badge when hovering
+        // Floating HUD pill when hovering
         if (graph.is_hovering && graph.hover_x >= left && graph.hover_x <= width - right) {
             const double hf = 20.0 * std::pow(graph.upper_frequency / 20.0,
                 std::clamp((graph.hover_x - left) / plot_width, 0.0, 1.0));
@@ -282,11 +341,48 @@ private:
             } else {
                 std::snprintf(badge, sizeof(badge), "%.0f Hz · Bypassed", hf);
             }
-            const double bx = width - right;
-            ink(fg, 0.90);
-            text(w, cr, badge, bx, 10, 1.0);
+            PangoLayout* bl = gtk_widget_create_pango_layout(w, badge);
+            PangoAttrList* ba = pango_attr_list_new();
+            pango_attr_list_insert(ba, pango_attr_scale_new(0.84));
+            pango_layout_set_attributes(bl, ba);
+            int bw = 0, bh = 0;
+            pango_layout_get_pixel_size(bl, &bw, &bh);
+            const double bx = width - right - bw - 8;
+            const double by = 10.0 - bh / 2.0 - 2.0;
+            ink(background, 0.90);
+            rounded_rect(cr, bx, by, bw + 14, bh + 4, 8);
+            cairo_fill_preserve(cr);
+            ink(fg, 0.16);
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
+            ink(fg, 0.92);
+            cairo_move_to(cr, bx + 7, by + 2);
+            pango_cairo_show_layout(cr, bl);
+            pango_attr_list_unref(ba);
+            g_object_unref(bl);
         }
         return FALSE;
+    }
+
+    static void rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
+        if (w < 2 * r) r = w / 2;
+        if (h < 2 * r) r = h / 2;
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x + w - r, y + r, r, -1.5707963, 0);
+        cairo_arc(cr, x + w - r, y + h - r, r, 0, 1.5707963);
+        cairo_arc(cr, x + r, y + h - r, r, 1.5707963, 3.1415926);
+        cairo_arc(cr, x + r, y + r, r, 3.1415926, 4.7123889);
+        cairo_close_path(cr);
+    }
+
+    void set_cursor_name(GtkWidget* w, const char* name) {
+        if (name == last_cursor_) return;
+        last_cursor_ = name;
+        GdkWindow* gwin = gtk_widget_get_window(w);
+        if (!gwin) return;
+        GdkCursor* cursor = name ? gdk_cursor_new_from_name(gtk_widget_get_display(w), name) : nullptr;
+        gdk_window_set_cursor(gwin, cursor);
+        if (cursor) g_object_unref(cursor);
     }
 
 public:
@@ -316,9 +412,23 @@ public:
         graph.is_hovering = true;
         graph.hover_x = event->x;
         graph.hover_y = event->y;
-        constexpr double left = 54, right = 20;
+        constexpr double left = 54, right = 20, top = 28, bottom = 27;
         const double width = gtk_widget_get_allocated_width(w);
+        const double height = gtk_widget_get_allocated_height(w);
         const double plot_width = width - left - right;
+        const bool in_plot = plot_width > 0 && event->x >= left && event->x <= width - right &&
+                             event->y >= top && event->y <= height - bottom;
+        const double cutoff_x = plot_width > 0
+            ? left + std::log(graph.params.freq_hz / 20.0) / std::log(graph.upper_frequency / 20.0) * plot_width
+            : -100.0;
+        graph.hovering_crossover = in_plot && std::abs(event->x - cutoff_x) <= 14.0;
+        if (graph.dragging_crossover || graph.hovering_crossover) {
+            graph.set_cursor_name(w, "col-resize");
+        } else if (in_plot) {
+            graph.set_cursor_name(w, "crosshair");
+        } else {
+            graph.set_cursor_name(w, nullptr);
+        }
         if (graph.dragging_crossover && plot_width > 0 && graph.crossover_callback) {
             const double frequency = 20.0 * std::pow(graph.upper_frequency / 20.0,
                 std::clamp((event->x - left) / plot_width, 0.0, 1.0));
@@ -338,8 +448,10 @@ public:
     static gboolean on_leave(GtkWidget* w, GdkEventCrossing*, gpointer data) {
         auto& graph = *static_cast<ResponseGraph*>(data);
         graph.is_hovering = false;
+        graph.hovering_crossover = false;
         graph.hover_x = -1.0;
         graph.hover_y = -1.0;
+        graph.set_cursor_name(w, nullptr);
         if (graph.hover_leave_callback) {
             graph.hover_leave_callback();
         }
@@ -396,9 +508,10 @@ public:
         if (db >= channel.hold_db) {
             channel.hold_db = db;
             channel.hold_ms = now_ms;
-        } else if (channel.hold_db > FLOOR_DB) {
+        } else if (channel.hold_db > FLOOR_DB && now_ms > channel.hold_ms) {
             const float elapsed_s = static_cast<float>(now_ms - channel.hold_ms) / 1000.0f;
             channel.hold_db = std::max(FLOOR_DB, channel.hold_db - HOLD_DECAY_DB_PER_S * elapsed_s);
+            channel.hold_ms = now_ms;
         }
     }
 
@@ -454,46 +567,63 @@ private:
             {"R", &meter.right, top + bar_h + gap}
         };
 
-        cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 10.5);
+        const auto draw_text = [&](const char* str, double tx, double ty, double scale, PangoWeight weight, bool monospace, double align_x) {
+            PangoLayout* layout = gtk_widget_create_pango_layout(w, str);
+            PangoAttrList* attrs = pango_attr_list_new();
+            pango_attr_list_insert(attrs, pango_attr_scale_new(scale));
+            pango_attr_list_insert(attrs, pango_attr_weight_new(weight));
+            if (monospace) pango_attr_list_insert(attrs, pango_attr_family_new("monospace"));
+            pango_layout_set_attributes(layout, attrs);
+            int tw = 0, th = 0;
+            pango_layout_get_pixel_size(layout, &tw, &th);
+            cairo_move_to(cr, tx - tw * align_x, ty - th / 2.0);
+            pango_cairo_show_layout(cr, layout);
+            pango_attr_list_unref(attrs);
+            g_object_unref(layout);
+        };
+
+        // Smooth calibrated linear gradient across full meter span (-60..0 dB).
+        cairo_pattern_t* bar_grad = cairo_pattern_create_linear(left_pad, 0, left_pad + bar_w, 0);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 0.0, accent.red, accent.green, accent.blue, 0.92);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 0.88, accent.red, accent.green, accent.blue, 0.95);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 0.94, 0.92, 0.62, 0.12, 0.95);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 0.99, 0.90, 0.22, 0.22, 0.98);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 1.0, 0.90, 0.22, 0.22, 1.0);
 
         for (const auto& row : rows) {
             // 1. Channel label ("L" / "R")
-            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.75);
-            cairo_move_to(cr, 2.0, row.y + bar_h - 1.0);
-            cairo_show_text(cr, row.label);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.80);
+            draw_text(row.label, 2.0, row.y + bar_h * 0.5, 0.86, PANGO_WEIGHT_BOLD, false, 0.0);
 
             // 2. Trough (Background slot)
             cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.10);
             rounded_rect(cr, left_pad, row.y, bar_w, bar_h, 3.0);
             cairo_fill(cr);
 
-            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.15);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.16);
             cairo_set_line_width(cr, 1.0);
             rounded_rect(cr, left_pad, row.y, bar_w, bar_h, 3.0);
             cairo_stroke(cr);
 
-            // 3. Active filled level bar
+            // 3. Calibrated gradient level bar
             if (row.ch->peak_db > FLOOR_DB) {
                 const double fill_w = std::max(4.0, x_of(row.ch->peak_db) - left_pad);
-                if (row.ch->peak_db >= -0.5f) {
-                    cairo_set_source_rgba(cr, 0.95, 0.25, 0.25, 0.95);
-                } else if (row.ch->peak_db >= -3.0f) {
-                    cairo_set_source_rgba(cr, 0.95, 0.70, 0.20, 0.95);
-                } else {
-                    gdk_cairo_set_source_rgba(cr, &accent);
-                }
+                cairo_save(cr);
                 rounded_rect(cr, left_pad, row.y, fill_w, bar_h, 3.0);
+                cairo_clip(cr);
+                cairo_set_source(cr, bar_grad);
+                cairo_rectangle(cr, left_pad, row.y, fill_w, bar_h);
                 cairo_fill(cr);
+                cairo_restore(cr);
             }
 
-            // 4. Peak hold tick
+            // 4. Theme-contrast peak hold tick
             if (row.ch->hold_db > FLOOR_DB) {
                 const double hx = std::clamp(x_of(row.ch->hold_db), left_pad, left_pad + bar_w);
-                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.95);
+                cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.92);
                 cairo_set_line_width(cr, 2.0);
-                cairo_move_to(cr, hx, row.y);
-                cairo_line_to(cr, hx, row.y + bar_h);
+                cairo_move_to(cr, hx, row.y - 1.0);
+                cairo_line_to(cr, hx, row.y + bar_h + 1.0);
                 cairo_stroke(cr);
             }
 
@@ -504,14 +634,13 @@ private:
             } else {
                 std::snprintf(num, sizeof(num), "%+.1f dB", row.ch->peak_db);
             }
-            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.75);
-            cairo_move_to(cr, left_pad + bar_w + 6.0, row.y + bar_h - 1.0);
-            cairo_show_text(cr, num);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.80);
+            draw_text(num, left_pad + bar_w + 6.0, row.y + bar_h * 0.5, 0.80, PANGO_WEIGHT_BOLD, true, 0.0);
         }
+        cairo_pattern_destroy(bar_grad);
 
         // Scale ticks and dB markings along the bottom
         const double scale_y = top + 2.0 * bar_h + gap + 4.0;
-        cairo_set_font_size(cr, 9.0);
         cairo_set_line_width(cr, 1.0);
         for (float db : {-60.0f, -36.0f, -24.0f, -18.0f, -12.0f, -6.0f, 0.0f}) {
             const double tx = x_of(db);
@@ -522,11 +651,8 @@ private:
 
             char lbl[12];
             std::snprintf(lbl, sizeof(lbl), "%.0f", db);
-            cairo_text_extents_t ext;
-            cairo_text_extents(cr, lbl, &ext);
-            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.55);
-            cairo_move_to(cr, tx - ext.width / 2.0, scale_y + 12.0);
-            cairo_show_text(cr, lbl);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.62);
+            draw_text(lbl, tx, scale_y + 10.0, 0.72, PANGO_WEIGHT_NORMAL, false, 0.5);
         }
 
         return FALSE;

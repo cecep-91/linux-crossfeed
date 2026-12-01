@@ -128,7 +128,12 @@ bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32
     sample_rate_ = playback_rate;
     buffer_frames_ = playback_frames;
 
-    dsp_->set_params(static_cast<float>(sample_rate_), dsp_->get_level_db(), dsp_->get_freq_hz(), dsp_->is_enabled());
+    if (!dsp_->set_params(static_cast<float>(sample_rate_), dsp_->get_level_db(), dsp_->get_freq_hz(), dsp_->is_enabled())) {
+        std::cerr << "[crossfeed] ALSA: Negotiated rate " << sample_rate_
+                  << " Hz is outside supported DSP range (8000-192000 Hz)." << std::endl;
+        cleanup();
+        return false;
+    }
     return true;
 }
 
@@ -146,22 +151,32 @@ bool AlsaBackend::run() {
         if (r < 0) {
             r = snd_pcm_recover(capture_handle_, static_cast<int>(r), 0);
             if (r < 0) {
-                if (running_.load()) std::cerr << "[crossfeed] ALSA read error." << std::endl;
+                if (!stop_requested_.load()) std::cerr << "[crossfeed] ALSA read error." << std::endl;
                 break;
             }
             continue;
         }
+        if (r == 0) continue;
 
         dsp_->process_interleaved(in_buf.data(), out_buf.data(), static_cast<size_t>(r));
 
-        snd_pcm_sframes_t w = snd_pcm_writei(playback_handle_, out_buf.data(), static_cast<size_t>(r));
-        if (w < 0) {
-            w = snd_pcm_recover(playback_handle_, static_cast<int>(w), 0);
+        snd_pcm_sframes_t written = 0;
+        while (written < r && !stop_requested_.load()) {
+            snd_pcm_sframes_t w = snd_pcm_writei(
+                playback_handle_, out_buf.data() + static_cast<size_t>(written) * 2,
+                static_cast<snd_pcm_uframes_t>(r - written));
             if (w < 0) {
-                if (running_.load()) std::cerr << "[crossfeed] ALSA write error." << std::endl;
-                break;
+                w = snd_pcm_recover(playback_handle_, static_cast<int>(w), 0);
+                if (w < 0) {
+                    if (!stop_requested_.load()) std::cerr << "[crossfeed] ALSA write error." << std::endl;
+                    break;
+                }
+                continue;
             }
+            if (w == 0) break;
+            written += w;
         }
+        if (written < r && !stop_requested_.load()) break;
     }
 
     running_.store(false);

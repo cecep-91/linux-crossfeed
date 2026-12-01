@@ -14,7 +14,7 @@
 
 Crossfeed blends a filtered portion of each stereo channel into the opposite ear, reducing extreme left/right separation in headphone listening. One C++17 executable provides the audio engine, GTK3 controls, tray menu, and CLI, with PipeWire, PulseAudio, and ALSA backends.
 
-**Version 2.8.0** introduces selectable Acoustic Voicing Architecture (Analog Voicing vs. Studio Reference Flat Mono), redesigned high-contrast response hover previews with electric cyan styling, per-application stream exclusion and routing fixes, studio horizontal L/R stereo peak meters, and automatic GUI hot-reloading on binary updates. See the [release notes](RELEASE_NOTES.md) or [download the release](https://github.com/cecep-91/linux-crossfeed/releases/tag/v2.8.0).
+**Crossfeed** blends a filtered portion of each stereo channel into the opposite ear using an acoustic 1st-order complementary filter, reducing extreme left/right separation in headphone listening without hollowing out the center image. One C++17 executable provides the audio engine, GTK3 controls, tray menu, and CLI, with PipeWire, PulseAudio, and ALSA backends.
 
 | Adwaita · light | Breeze · dark |
 | --- | --- |
@@ -79,56 +79,49 @@ Normal GUI/engine operation changes audio routing to feed the crossfeed processo
 
 ## Using the GUI
 
-- **Crossfeed switch:** turn crossfeed on or listen to the original audio. Controls remain available while crossfeed is off; the active output trim and shared output volume still apply.
-- **Listening presets:** choose Jan Meier, Chu Moy, Bauer BS2B, Linkwitz, or Studio 30°. Expand **My presets** and choose **Save current…** to keep your settings or **Use preset** to recall them. **More…** contains rename, duplicate, delete, import, and export. The reset button restores the built-in filter defaults.
-- **Optional comparison tools:** enable **Menu → Show comparison tools** to reveal the entire **Hear the difference** card, including Original audio / With crossfeed, A/B slots, output volume, and meters. It is hidden by default.
-- **Frequency response:** see how the current settings affect mono and side signals. Hover for frequency and gain values.
-- **Crossfeed blend and crossover:** adjust how much reaches the opposite ear and the upper range of that blend. Spin boxes provide numeric entry; double-click a slider to reset it.
-- **Spatial effects:** turn on delay, phase rotation, head shadow, and output trim, or turn them off for Pure crossfeed. Expand **Fine-tune spatial effects** to adjust each stage.
+- **Crossfeed switch:** turn crossfeed on or bypass to the original audio. Controls remain available while bypassed; shared preamp volume and safety limiting stay active on both paths.
+- **Tune tab:** adjust **Blend** (`-30` to `-3 dB` DC channel separation), **Crossover** (`200` to `2000 Hz` low-pass rolloff), and optional **Extra Delay** (`0` to `500 µs`). Spin boxes provide numeric entry; double-click a slider or drag the crossover marker directly on the frequency response graph.
+- **Presets tab:** choose **Jan Meier**, **Chu Moy**, **Bauer BS2B**, **Linkwitz**, **Studio 30°**, or **JM-1 Diffuse**, with non-destructive hover/focus response curve previews.
+- **Saved tab:** save, recall, rename, duplicate, delete, import, or export `.crossfeed` presets (portable v3 format, backward-compatible with v1/v2 preset files).
+- **Optional comparison tools:** enable **Menu → A/B Audition Tools** (hidden by default) to reveal Original / With Crossfeed toggling, session **A/B slots**, **Preamp** trim, the **Lookahead Limiter**, and **Input/Output Stereo Meters** (sample-peak + 24 dB/s envelope with clip holds and true-peak / GR readouts).
 - **Output and buffer/quantum:** inspect the selected device, backend, negotiated rate, and block size. Block duration is not total audio latency.
 
 Presets wrap and tuning controls move into one column on smaller windows. Scrolling over sliders or spin boxes scrolls the view instead of changing their values.
 
-### Compare with the same output trim
+### Compare cleanly with A/B audition tools
 
-1. Open the app menu (☰) and enable **Show comparison tools**. The whole card is hidden by default; this display preference is remembered in `gui.ini` beside the engine settings. Preview mode keeps the choice temporary.
-2. Choose **Original audio** or **With crossfeed**. Both use the selected preset's active output-trim gain: with −2 dB trim, original audio also gets −2 dB. There is no measurement or calibration wait.
-3. To compare two presets or adjustments, expand **Compare two settings (optional)**. Configure the first and choose **Save current as A**, then configure the second and choose **Save current as B**. Use **Listen to A** and **Listen to B** to switch. Original audio follows the last selected setting's trim.
+1. Open the app menu (☰) and enable **A/B Audition Tools**. The card is hidden by default; this GUI-only preference is remembered in `gui.ini` beside engine settings. Preview mode keeps the choice temporary.
+2. Choose **Original audio** or **With crossfeed**. Both share the configured **Preamp** and **Lookahead Limiter**, so level adjustments and bypass transitions remain click-free and comparable.
+3. Expand **A / B Comparison Slots (Session)** to store **A** and **B** snapshots (including level, frequency, delay, preamp, and limiter) and switch seamlessly with `20 ms` crossfades.
 
-![Optional comparison tools showing shared output trim](data/screenshots/listening.png)
+![Optional comparison tools showing shared preamp and meters](data/screenshots/listening.png)
 
-The same trim applies whether you select Original audio here or bypass using the header switch, shortcut, tray, or CLI. Advanced mode applies the configured output trim to both paths. Pure mode bypasses that trim stage on both paths. The additional **Output volume** preamp also applies equally to both. For example, −2 dB trim plus −3 dB preamp gives −5 dB total gain on the original audio. Ordinary changes and bypass transitions remain smoothed.
+Because the complementary filter sums `D(z) + C(z) = 1`, `delay = 0 µs` produces a flat `0.00 dB` mono response across the entire spectrum, while the low-pass filter naturally provides realistic low-frequency interaural time delay (~255–345 µs at `100 Hz`) without adding mid-band comb notches.
 
-This copies the output gain setting; it does not measure or normalize perceived loudness. Crossfeed can still change the signal's energy because it blends and filters the channels. A/B slots retain their own trim settings and last for the engine session. Use **My presets** to keep settings between sessions. Showing or hiding the comparison card does not change playback.
+Expand **Volume, Limiter & Meters** inside the optional card for **Preamp** (`-12` to `+12 dB`), **Safety Limiter**, and L/R peak/envelope meters with clip holds until **Reset Peaks**. Both inter-sample true peak (`4x` Catmull-Rom) and block sample peak are monitored continuously.
 
-Expand **Volume & meters** inside the optional card for **Output volume** and input/output sample-peak meters. Peak holds and clipping flags remain until **Clear peak readings**. Lower Output volume if the output clips. The meters do not measure inter-sample true peaks. For unscaled dry audio, set active output trim and Output volume to 0 dB (or use Pure mode with 0 dB Output volume).
-
-User presets include filter settings and preamp, and are stored in `presets.crossfeed` beside `state.json`. Export writes the selected preset; import validates the complete file and gives duplicate names a suffix. The portable text format is versioned, limited to 128 presets and 64 KiB, and saved atomically. Preview-mode presets are temporary and import/export is disabled.
+User presets include filter settings, preamp, and limiter state, and are stored in `presets.crossfeed` beside `state.json`. Export writes the selected preset; import validates the complete file and deduplicates names. The portable text format is limited to 128 presets and 64 KiB and saved atomically. Preview-mode presets are temporary and import/export is disabled.
 
 ### Reading the graph
 
 | Trace | Meaning |
 | --- | --- |
-| **Solid — Mono (L + R)** | Direct + crossfeed: the response to identical left and right inputs |
-| **Dashed — Side (L − R)** | Direct − crossfeed: the response to opposite-polarity left and right inputs |
+| **Solid — Mono (L + R)** | Direct + crossfeed: the response to identical left and right inputs (`0.00 dB` flat at `delay = 0 µs`) |
+| **Dashed — Side (L − R)** | Direct − crossfeed: the response to opposite-polarity left and right inputs (crossfeed narrowing at low frequencies) |
 
-The graph is a **calculated steady-state filter response**, not a live spectrum analyzer. It updates with sliders, presets, effects mode, bypass, voicing, and reported sample rate. It uses the DSP's prepared coefficients and includes phase, the linear fractional delay, output trim and preamp. Dry audio displays a flat response at its applied gain; it is 0 dB only when no attenuation or preamp is applied. At lower sample rates, the graph stops below Nyquist.
-
-Two voicings are available on the Tune page. **Classic voicing** (the default) is the exact historical curve, preserved bit-for-bit. **Flat mono** reshapes the cross path — the direct shelf is decoupled from the blend and the cross gain is capped — so the mono (L+R) response stays within about 1.5 dB of flat from 100 Hz to 10 kHz for every preset; per-preset measured deviations are documented in `src/presets.hpp` and re-verified by the response tests. Saved presets carry the voicing flag; preset files use version 2, and older version-1 files load as Classic.
-
-The DC readouts describe only the response at zero frequency. A near-flat DC value does not imply a flat response across the audible band: the existing Meier advanced preset, for example, has a mono dip of roughly **−5.6 dB near 410 Hz at 48 kHz**. The graph makes this behavior visible; this release preserves the existing processed preset voicing.
+The graph is a **calculated steady-state filter response**, not a live spectrum analyzer. It updates with sliders, presets, delay, bypass, preamp, and reported sample rate, using the DSP's exact 1st-order coefficients and fractional delay model. Dry/bypass displays a flat response at the active preamp gain. At lower sample rates, the graph stops below Nyquist.
 
 ### Keyboard and tray controls
 
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+B` | Toggle bypass |
-| `Ctrl+1` … `Ctrl+5` | Select a preset |
+| `Ctrl+1` … `Ctrl+6` | Select a preset |
 | `Ctrl+R` | Reset to defaults |
 | `Esc` / `Ctrl+W` | Hide the normal GUI window; exit in preview mode |
 | `Ctrl+Q` | Quit the GUI and request engine shutdown |
 
-In normal mode, closing the window hides it while the engine continues running. Open Crossfeed again to show it. Where the desktop supports tray indicators, the tray menu also provides bypass, presets, effects mode, engine start/stop, and Quit.
+In normal mode, closing the window hides it while the engine continues running. Open Crossfeed again to show it. Where the desktop supports tray indicators, the tray menu also provides bypass, presets, engine start/stop, and Quit.
 
 ## Command line
 
@@ -149,21 +142,18 @@ crossfeed off
 # Presets and tuning
 crossfeed presets
 crossfeed preset meier
-crossfeed set --pure
-crossfeed set --effects
-crossfeed set --level -12 --freq 650 --delay 280 --phase 1500
-crossfeed set --trim -1.5 --shadow 3200
-crossfeed set --preamp -3
+crossfeed set --level -9.5 --freq 650 --delay 0
+crossfeed set --preamp -3 --limiter 1
 crossfeed preset "My preset"  # Exact name from the saved preset library
 
 # Optional A/B listening (engine must be running)
 crossfeed ab store a
 crossfeed preset chumoy
 crossfeed ab store b
-crossfeed status --json      # Includes trim, A/B slots, and peak holds
+crossfeed status --json      # Includes A/B slots and peak holds
 crossfeed ab a
 crossfeed ab b
-crossfeed ab dry             # Follows the selected setting's active trim
+crossfeed ab dry             # Follows active preamp and limiter setting
 crossfeed meters reset
 
 # Offline computation benchmark and command reference
@@ -179,24 +169,23 @@ Settings are saved under `$XDG_CONFIG_HOME/pipewire-crossfeed/state.json`, or `~
 
 ## Processing and presets
 
-Both modes process stereo float32 PCM:
+All backends process stereo float32 PCM through a complementary 1st-order network:
 
-| Mode | Direct path | Cross-ear path | Output trim |
+- `g = 10^(level_db / 20)`, `k = g / (1 + g)` so DC inter-channel separation equals `|level_db|` cleanly across the full `-30` to `-3 dB` range with zero bass inversion.
+- **Direct path:** `D(z) = 1 - k * L1(z)` (matched complementary high-shelf boost on mids/highs above cutoff).
+- **Cross-ear path:** `C(z) = k * L1(z) * z^-delay` (1st-order bilinear low-pass at `freq_hz`, plus optional sub-sample cubic/linear fractional delay `0–500 µs`).
+- **Output stage:** shared `preamp_db` gain and optional stereo-linked 4x oversampled lookahead limiter (`-0.1 dBFS` ceiling), applied identically to processed and bypassed audio.
+
+Preset names acknowledge familiar crossfeed designs (adapted cleanly to the complementary filter model).
+
+| Preset / CLI ID | Blend (`level_db`) | Crossover (`freq_hz`) | Extra Delay (`delay_us`) |
 | --- | --- | --- | --- |
-| **Pure** | Low-shelf compensation | Q = 0.5 low-pass, then blend gain | Bypassed |
-| **Spatial effects / Advanced** | Low-shelf compensation | Low-pass → head-shadow low-pass → all-pass → fractional delay → blend gain | Applied to the entire mix |
-
-Left output combines the left direct path and right cross-ear path; right output combines the right direct path and left cross-ear path. Pure mode retains filter phase/group delay. The advanced delay control adds delay on top of that introduced by the filters. An all-pass has flat magnitude in isolation, but its phase changes the direct-plus-cross sum; it does not guarantee cancellation-free output. Output trim is not a limiter.
-
-Preset names acknowledge familiar crossfeed designs; they do not establish circuit-equivalent emulation or calibrated speaker angles. Selecting a preset enables spatial effects.
-
-| Preset / CLI ID | Blend | Crossover | Delay | All-pass | Trim | Shadow |
-| --- | --- | --- | --- | --- | --- | --- |
-| Jan Meier / `meier` | −9.5 dB | 650 Hz | 280 µs | 1500 Hz | −1.5 dB | 3200 Hz |
-| Chu Moy / `chumoy` | −6.0 dB | 700 Hz | 260 µs | 2000 Hz | −2.0 dB | 2800 Hz |
-| Bauer BS2B / `bs2b` | −4.5 dB | 700 Hz | 350 µs | 1200 Hz | −2.5 dB | 2500 Hz |
-| Linkwitz / `linkwitz` | −7.0 dB | 1200 Hz | 220 µs | 1600 Hz | −1.8 dB | 4000 Hz |
-| Studio 30° / `studio` | −8.0 dB | 850 Hz | 250 µs | 1800 Hz | −1.5 dB | 3500 Hz |
+| Jan Meier / `meier` | −9.5 dB | 650 Hz | 0 µs |
+| Chu Moy / `chumoy` | −6.0 dB | 700 Hz | 0 µs |
+| Bauer BS2B / `bs2b` | −4.5 dB | 700 Hz | 0 µs |
+| Linkwitz / `linkwitz` | −7.0 dB | 1200 Hz | 70 µs |
+| Studio 30° / `studio` | −8.0 dB | 850 Hz | 0 µs |
+| JM-1 Diffuse / `jm1` | −10.0 dB | 750 Hz | 0 µs |
 
 ### Real-time behavior and limits
 
@@ -248,7 +237,7 @@ GTK_THEME=Adwaita:dark xvfb-run -a make test-gui
 | `make test-gui` | Actual GTK controls in disconnected preview mode: switches, graph updates, presets, rate bounds, narrow layout, and stopped state |
 | `make bench` | Offline callback computation time for steady input, decaying silence, parameter changes, A/B recalls, and bypass |
 
-Listening tests verify that dry samples follow the active trim and shared preamp at 8–192 kHz, and that processed samples use the same trim multiplier. They cover Advanced/Pure modes, planar/interleaved processing, smoothed trim changes, A/B recall, rate fallback/recovery, graph agreement, clipping, preset storage, and concurrent control/telemetry. GUI tests verify the hidden-by-default menu option, preference persistence, preview isolation, and narrow layouts.
+Listening tests verify that dry and processed paths share preamp and lookahead limiting across 8–192 kHz, exact `|level_db|` DC separation, flat `0.00 dB` mono sum at `0 µs`, planar/interleaved equivalence, smoothed transitions, A/B recall, rate fallback/recovery, graph agreement, clipping/true-peak metering, preset v1/v2/v3 compatibility, and concurrent control/telemetry. GUI tests verify the hidden-by-default menu option, preference persistence, preview isolation, linear meter ballistics, and narrow layouts.
 
 Core tests do not require GTK development headers. IPC tests require local Unix socket permissions; routing tests require Python 3 and the full application build. Sanitizer targets need the compiler's matching runtime/development packages. GTK tests require a display or Xvfb and write screenshots to `/tmp/crossfeed-gui-preview`. Other installed themes can be tested with `GTK_THEME=Breeze`, `GTK_THEME=Breeze-Dark`, or `GTK_THEME=HighContrast`.
 
@@ -267,6 +256,6 @@ The [release workflow](.github/workflows/release.yml) builds Debian/RPM packages
 
 ## Acknowledgments and license
 
-Crossfeed draws inspiration from Meier, Moy, Bauer, and Linkwitz crossfeed designs, and uses biquad formulations associated with Robert Bristow-Johnson's Audio EQ Cookbook. Thanks to the PipeWire, PulseAudio, ALSA, GTK, and Ayatana communities for the underlying audio and desktop infrastructure.
+Crossfeed draws inspiration from Meier, Moy, Bauer, and Linkwitz complementary crossfeed networks. Thanks to the PipeWire, PulseAudio, ALSA, GTK, and Ayatana communities for the underlying audio and desktop infrastructure.
 
 Released under the [MIT License](LICENSE).

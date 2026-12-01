@@ -31,7 +31,7 @@ static void bench_rate(float rate, size_t frames, bool decay, bool changes, bool
     for (int block = 0; block < blocks; ++block) {
         // Model control updates outside the measured callback interval.
         if (changes && block % 32 == 0)
-            dsp.set_delay_us(block % 64 == 0 ? 100.f : 700.f);
+            dsp.set_delay_us(block % 64 == 0 ? 100.f : 400.f);
         if (comparing && block % 32 == 0) dsp.recall_slot((block / 32) % 2);
         if (comparing && block % 32 == 16) dsp.set_enabled(false);
         const auto start = std::chrono::steady_clock::now();

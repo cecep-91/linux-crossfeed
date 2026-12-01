@@ -11,6 +11,7 @@ namespace crossfeed {
 struct PipeWireRoutingTestAccess {
     static void step(PipeWireBackend& backend) { backend.service_routing(); }
     static void loop(PipeWireBackend& backend) { backend.link_manager_loop(); }
+    static void unload(PipeWireBackend& backend) { backend.unload_null_sink(); }
 };
 }
 
@@ -36,10 +37,15 @@ int main(int argc, char**) {
             backend.set_excluded_apps(excluded);
         }
         else if (command == "STEP" && !loop) crossfeed::PipeWireRoutingTestAccess::step(backend);
+        else if (command == "UNLOAD" && !loop) crossfeed::PipeWireRoutingTestAccess::unload(backend);
         else if (command == "STRESS") {
             std::thread writer([&] {
                 for (int i = 0; i < 1000; ++i) {
                     backend.set_target(i % 2 ? "auto" : "usb.dac");
+                    if (i % 50 == 0) {
+                        backend.set_excluded_apps((i / 50) % 2 ? std::vector<std::string>{"Firefox"}
+                                                               : std::vector<std::string>{});
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
             });
@@ -47,6 +53,7 @@ int main(int argc, char**) {
                 backend.get_requested_target();
                 backend.get_active_target();
                 backend.get_output_state();
+                if (i % 1000 == 0) backend.app_statuses();
             }
             writer.join();
             backend.set_target("auto");

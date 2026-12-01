@@ -9,17 +9,26 @@
 
 namespace crossfeed {
 
+static std::string runtime_dir() {
+    const char* xdg_runtime = std::getenv("XDG_RUNTIME_DIR");
+    if (xdg_runtime && *xdg_runtime) return xdg_runtime;
+    return "/run/user/" + std::to_string(getuid());
+}
+
 static bool has_pipewire_server() {
-    uid_t uid = getuid();
-    std::string pw_sock = "/run/user/" + std::to_string(uid) + "/pipewire-0";
+    const char* pw_dir = std::getenv("PIPEWIRE_RUNTIME_DIR");
+    const char* pw_remote = std::getenv("PIPEWIRE_REMOTE");
+    const std::string remote = (pw_remote && *pw_remote) ? pw_remote : "pipewire-0";
+    const std::string pw_sock = remote.front() == '/'
+        ? remote
+        : std::string((pw_dir && *pw_dir) ? pw_dir : runtime_dir()) + "/" + remote;
     struct stat st;
     return (stat(pw_sock.c_str(), &st) == 0);
 }
 
 static bool has_pulse_server() {
     if (std::getenv("PULSE_SERVER")) return true;
-    uid_t uid = getuid();
-    std::string pulse_sock = "/run/user/" + std::to_string(uid) + "/pulse/native";
+    const std::string pulse_sock = runtime_dir() + "/pulse/native";
     struct stat st;
     return (stat(pulse_sock.c_str(), &st) == 0);
 }

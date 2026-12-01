@@ -83,15 +83,15 @@ int main() {
     assert(send("TARGET auto").find("error") == std::string::npos);
     assert(Config::load_state(saved_target) && saved_target.target_sink == "auto");
     auto before = dsp.get_params();
-    for (const char* command : {"SET level=-20 delay=nan", "SET freq=inf", "SET trim=-inf",
-                                "SET freq=123junk", "SET advanced=maybe"}) {
+    for (const char* command : {"SET level=-20 delay=nan", "SET freq=inf", "SET preamp=-inf",
+                                "SET freq=123junk", "SET limiter=maybe", "SET trim=-2"}) {
         assert(send(command).find("error") != std::string::npos);
         assert(dsp.get_params().generation == before.generation);
         assert(config.level_db == DEFAULT_LEVEL_DB);
     }
-    assert(send("SET level=-14 freq=800 pure=1").find("error") == std::string::npos);
+    assert(send("SET level=-14 freq=800 delay=200").find("error") == std::string::npos);
     assert(dsp.get_params().generation == before.generation + 1);
-    assert(dsp.get_level_db() == -14 && !dsp.get_advanced_effects());
+    assert(dsp.get_level_db() == -14 && dsp.get_delay_us() == 200.0f);
     before = dsp.get_params();
     assert(send("PRESET meier").find("Jan Meier") != std::string::npos);
     assert(dsp.get_params().generation == before.generation + 1);
@@ -119,7 +119,7 @@ int main() {
     assert(send("AB A").find("error") == std::string::npos);
     assert(dsp.get_level_db() == -9.5f);
     assert(send("AB DRY").find("\"enabled\": false") != std::string::npos);
-    assert(send("STATUS").find("\"bypass_follows_trim\": true") != std::string::npos);
+    assert(send("STATUS").find("\"preamp_db\": -6") != std::string::npos);
     ConfigState saved;
     assert(Config::load_state(saved) && saved.preamp_db == -6);
     assert(send("METERS RESET").find("error") == std::string::npos);
@@ -163,36 +163,29 @@ int main() {
         assert(write(big, "\n", 1) == 1);
         assert(drain(big).find("bad_request") != std::string::npos);
     }
-    // A temporary rate-ceiling clamp must not destroy the requested cutoff.
+    // A temporary rate-ceiling clamp must not destroy the requested cutoff,
+    // either in the DSP requested snapshot or in saved state.json.
     dsp.request_sample_rate(8000);
     assert(dsp.service_sample_rate());
     assert(send("SET freq=2000").find("error") == std::string::npos);
     assert(dsp.get_requested_params().freq_hz == 2000.0f);
+    {
+        ConfigState saved_freq;
+        assert(Config::load_state(saved_freq) && saved_freq.freq_hz == 2000.0f);
+    }
     dsp.request_sample_rate(48000);
     assert(dsp.service_sample_rate());
     assert(dsp.get_params().freq_hz == 2000.0f);
-    // Presets must keep the active voicing mode (not silently reset it to the
-    // legacy default) and persist everything they applied.
-    assert(send("SET flat=1").find("error") == std::string::npos);
-    assert(!dsp.get_params().legacy_voicing);
-    assert(send("PRESET bs2b").find("error") == std::string::npos);
-    assert(!dsp.get_params().legacy_voicing);
-    assert(send("STATUS").find("\"legacy_voicing\": false") != std::string::npos);
-    {
-        ConfigState saved_voicing;
-        assert(Config::load_state(saved_voicing) && !saved_voicing.legacy_voicing);
-    }
-    // A/B recall restores limiter and voicing with the slot; the saved state
+    // A/B recall restores limiter and delay with the slot; the saved state
     // must agree with what the engine is now playing.
-    assert(send("SET limiter=1").find("error") == std::string::npos);
+    assert(send("SET limiter=1 delay=220").find("error") == std::string::npos);
     assert(send("AB STORE A").find("\"slot_a\": true") != std::string::npos);
-    assert(send("SET limiter=0").find("error") == std::string::npos);
-    assert(send("SET legacy=1").find("error") == std::string::npos);
+    assert(send("SET limiter=0 delay=0").find("error") == std::string::npos);
     assert(send("AB A").find("error") == std::string::npos);
-    assert(dsp.get_limiter() && !dsp.get_params().legacy_voicing);
+    assert(dsp.get_limiter() && dsp.get_delay_us() == 220.0f);
     {
         ConfigState saved_ab;
-        assert(Config::load_state(saved_ab) && saved_ab.limiter && !saved_ab.legacy_voicing);
+        assert(Config::load_state(saved_ab) && saved_ab.limiter && saved_ab.delay_us == 220.0f);
     }
     // Fuzz: hostile inputs must produce clean errors, never crashes.
     assert(send("SET bogus=1").find("unknown_parameter") != std::string::npos);
@@ -248,6 +241,22 @@ int main() {
         assert(send("EXCLUDE mpv").find("mpv") != std::string::npos);
         assert(Config::load_state(saved_apps) && saved_apps.excluded_apps.size() == 1 &&
                saved_apps.excluded_apps[0] == "mpv");
+        assert(send("EXCLUDE Google Chrome (Beta)+").find("Google Chrome (Beta)+") != std::string::npos);
+        assert(Config::load_state(saved_apps) && saved_apps.excluded_apps.size() == 2 &&
+               saved_apps.excluded_apps[1] == "Google Chrome (Beta)+");
+        assert(send("INCLUDE Google Chrome (Beta)+").find("error") == std::string::npos);
+        assert(send("INCLUDE mpv").find("error") == std::string::npos);
+    }
+    // Config::save_state creates missing nested parent config directories.
+    {
+        const std::string nested_xdg = std::string(directory) + "/nested/a/b";
+        setenv("XDG_CONFIG_HOME", nested_xdg.c_str(), 1);
+        ConfigState nested_state;
+        nested_state.level_db = -7.5f;
+        assert(Config::save_state(nested_state));
+        ConfigState reloaded;
+        assert(Config::load_state(reloaded) && reloaded.level_db == -7.5f);
+        setenv("XDG_CONFIG_HOME", directory, 1);
     }
     {
         // rms_out feeds the GUI loudness match; it must reflect processed audio.

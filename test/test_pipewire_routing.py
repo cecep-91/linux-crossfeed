@@ -74,6 +74,8 @@ with (root / "lock").open("a") as lock:
             dump.append({"id": 990, "type": "PipeWire:Interface:Metadata",
                          "info": {"metadata": [{"key": "default.audio.sink",
                                                 "value": {"name": state["default"]}}]}})
+            if state.get("reverse_dump"):
+                dump.reverse()
             print(json.dumps(dump))
     elif command == "pw-link":
         if args[:1] == ["-d"]:
@@ -108,6 +110,8 @@ with (root / "lock").open("a") as lock:
         elif args[:1] == ["set-default-sink"]: state["default"] = args[1]
         elif args == ["list", "short", "sinks"]:
             print("99\tcrossfeed\tfake\tfloat32le 2ch 48000Hz\tRUNNING")
+            for idx, name in state.get("extra_sinks", []):
+                print(str(idx) + "\t" + name + "\tfake\tfloat32le 2ch 48000Hz\tRUNNING")
             for index, sink in enumerate(state["sinks"]): print(str(index) + "\t" + sink + "\tfake\tfloat32le 2ch 48000Hz\tRUNNING")
         elif args == ["list", "short", "sink-inputs"]: pass
         elif args[:1] == ["move-sink-input"]: pass
@@ -299,10 +303,10 @@ with session() as (graph, command):
     ready(command, SPEAKER)
 
 
-# Per-application exclusions: a check in the exclusion list never moves into
+# Per-application exclusions: case-insensitive exact match never moves into
 # crossfeed, and an excluded input already inside is returned to the target.
 with session() as (graph, command):
-    command("EXCLUDE Firefox")
+    command("EXCLUDE firefox")
     ready(command, DAC)  # Activation: mpv moves in, Firefox does not.
     state = graph.read()
     firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
@@ -318,11 +322,61 @@ with session() as (graph, command):
     state = graph.read()
     firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
     assert firefox[1] == dac_index, firefox  # Released back to the target.
-    command("INCLUDE Firefox")
+    command("INCLUDE firefox")
     command("STEP")
     state = graph.read()
     firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
     assert firefox[1] == cf_index, firefox  # Included again on the next pass.
+
+# Excluded apps alongside EasyEffects never hijack EasyEffects streams, and
+# policy updates wake/defer routing to the worker without inline pactl calls.
+with session() as (graph, command):
+    ee_index = 88
+    graph.write(extra_sinks=[[ee_index, "easyeffects_sink"]],
+                sink_inputs=[[100, 0, "Firefox"], [101, 0, "mpv"], [102, ee_index, "Spotify"]])
+    before_calls = len(graph.read()["calls"])
+    command("EXCLUDE firefox")
+    assert len(graph.read()["calls"]) == before_calls  # No synchronous pactl on control call.
+    ready(command, DAC)
+    state = graph.read()
+    spotify = next(e for e in state["sink_inputs"] if e[2] == "Spotify")
+    assert spotify[1] == ee_index, spotify
+    # Put Firefox on crossfeed manually so steady-state exclusion recovery runs.
+    state["sink_inputs"][0][1] = 99
+    graph.write(sink_inputs=state["sink_inputs"])
+    command("STEP")
+    state = graph.read()
+    spotify = next(e for e in state["sink_inputs"] if e[2] == "Spotify")
+    firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
+    assert spotify[1] == ee_index, spotify
+    assert firefox[1] != 99, firefox
+    # Toggling policy after activation triggers no pactl calls before STEP and
+    # continues preserving EasyEffects once STEP runs.
+    before_calls = len(graph.read()["calls"])
+    command("INCLUDE firefox")
+    assert len(graph.read()["calls"]) == before_calls
+    command("STEP")
+    state = graph.read()
+    spotify = next(e for e in state["sink_inputs"] if e[2] == "Spotify")
+    firefox = next(e for e in state["sink_inputs"] if e[2] == "Firefox")
+    assert spotify[1] == ee_index, spotify
+    assert firefox[1] == 99, firefox
+
+# Original desktop default sink is preserved across hotplug switches and restored on unload.
+with session() as (graph, command):
+    HEADPHONE = "analog.headphone"
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO}, default=SPEAKER)
+    ready(command, SPEAKER)
+    graph.write(sinks={SPEAKER: STEREO, DAC: STEREO, HEADPHONE: STEREO})
+    ready(command, HEADPHONE)
+    command("UNLOAD")
+    assert graph.read()["default"] == SPEAKER, graph.read()
+
+# Out-of-order pw-dump (Links and Ports emitted before Nodes/Metadata) still routes cleanly.
+with session() as (graph, command):
+    graph.write(reverse_dump=True)
+    ready(command, DAC)
+    assert graph.linked(DAC)
 
 # A checked-in pw-dump fixture must drive the real parser end to end, and a
 # steady graph must issue exactly one discovery call and nothing else per pass.

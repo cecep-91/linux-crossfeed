@@ -47,9 +47,9 @@ fi
 fetch_latest_release() {
     local response=""
     if command -v curl >/dev/null 2>&1; then
-        response=$(curl -fsSL -H "Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)
+        response=$(curl --connect-timeout 5 --max-time 15 -fsSL -H "Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)
     elif command -v wget >/dev/null 2>&1; then
-        response=$(wget -qO- --header="Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)
+        response=$(wget --timeout=15 --tries=1 -qO- --header="Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)
     fi
 
     if [ -z "$response" ]; then
@@ -85,9 +85,9 @@ verify_tarball_sha256() {
         return 1
     fi
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$sums_url" -o "$sums_file" || return 1
+        curl --connect-timeout 5 --max-time 15 -fsSL "$sums_url" -o "$sums_file" || return 1
     else
-        wget -q "$sums_url" -O "$sums_file" || return 1
+        wget --timeout=15 --tries=1 -q "$sums_url" -O "$sums_file" || return 1
     fi
     expected=$(awk -v name="$tarball_name" '$2 == name {print $1}' "$sums_file")
     if [ -z "$expected" ]; then
@@ -226,15 +226,35 @@ if [ "$HAS_UPDATE" = "0" ] && [ "$FORCE_UPDATE" = "0" ]; then
     exit 0
 fi
 
-# Check if engine was running before upgrade so we can restart it seamlessly
 WAS_RUNNING=0
-if [ -n "$INSTALLED_BIN" ] && "$INSTALLED_BIN" status >/dev/null 2>&1; then
-    WAS_RUNNING=1
-    echo "==> Crossfeed engine is currently running (stopping cleanly for upgrade)..."
-    "$INSTALLED_BIN" stop >/dev/null 2>&1 || true
-    pkill -f "crossfeed (run|start)" 2>/dev/null || true
-    sleep 0.3
-fi
+ENGINE_RESTARTED=0
+TMP_DIR=""
+
+stop_running_engine() {
+    if [ -n "$INSTALLED_BIN" ] && "$INSTALLED_BIN" status >/dev/null 2>&1; then
+        WAS_RUNNING=1
+        echo "==> Crossfeed engine is currently running (stopping cleanly for upgrade)..."
+        "$INSTALLED_BIN" stop >/dev/null 2>&1 || true
+        pkill -f "crossfeed (run|start)" 2>/dev/null || true
+        sleep 0.3
+    fi
+}
+
+cleanup_on_exit() {
+    if [ -n "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+    if [ "$WAS_RUNNING" = "1" ] && [ "$ENGINE_RESTARTED" = "0" ]; then
+        local target_exec="$DEFAULT_BIN"
+        if [ ! -x "$target_exec" ] && [ -n "$INSTALLED_BIN" ]; then
+            target_exec="$INSTALLED_BIN"
+        fi
+        if [ -x "$target_exec" ]; then
+            "$target_exec" start >/dev/null 2>&1 || true
+        fi
+    fi
+}
+trap 'cleanup_on_exit' EXIT
 
 if [ "$IS_GIT_REPO" = "1" ]; then
     echo "==> Updating from local Git repository ($ROOT_DIR)..."
@@ -247,6 +267,7 @@ if [ "$IS_GIT_REPO" = "1" ]; then
     make clean
     make -j"$(nproc 2>/dev/null || echo 4)"
 
+    stop_running_engine
     echo "==> Installing updated binary and desktop files..."
     ./install.sh
 else
@@ -266,17 +287,16 @@ else
     DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${LATEST_TAG}/${TARBALL_NAME}"
 
     TMP_DIR=$(mktemp -d -t crossfeed-upgrade-XXXXXX)
-    trap 'rm -rf "$TMP_DIR"' EXIT
 
     echo "==> Downloading $TARBALL_NAME..."
     if command -v curl >/dev/null 2>&1; then
-        curl -fSL "$DOWNLOAD_URL" -o "$TMP_DIR/$TARBALL_NAME"
+        curl --connect-timeout 5 --max-time 120 -fSL "$DOWNLOAD_URL" -o "$TMP_DIR/$TARBALL_NAME"
     else
-        wget -q "$DOWNLOAD_URL" -O "$TMP_DIR/$TARBALL_NAME"
+        wget --timeout=120 --tries=1 -q "$DOWNLOAD_URL" -O "$TMP_DIR/$TARBALL_NAME"
     fi
 
     # Verify the tarball against the release's published SHA256SUMS, fetched
-    # independently of the tarball itself. A mismatch aborts before extraction.
+    # independently of the tarball itself. A mismatch aborts before stopping audio or extracting.
     echo "==> Verifying checksum..."
     if ! verify_tarball_sha256 "$TMP_DIR/$TARBALL_NAME" "$TARBALL_NAME"; then
         if [ "$JSON_OUTPUT" = "1" ]; then
@@ -296,6 +316,7 @@ else
         exit 1
     fi
 
+    stop_running_engine
     echo "==> Running installer..."
     (cd "$PKG_DIR" && bash install.sh)
 fi
@@ -309,6 +330,7 @@ if [ "$WAS_RUNNING" = "1" ]; then
     fi
     if [ -x "$TARGET_EXEC" ]; then
         "$TARGET_EXEC" start || true
+        ENGINE_RESTARTED=1
     fi
 fi
 

@@ -2,6 +2,7 @@
 #include "gui_app.hpp"
 #include "config.hpp"
 #include <iomanip>
+#include <locale>
 #include <sstream>
 
 namespace crossfeed {
@@ -37,11 +38,6 @@ void GuiTray::build() {
     g_signal_connect(toggle_item_, "activate", G_CALLBACK(on_toggle), this);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu_), toggle_item_);
 
-    effects_item_ = gtk_check_menu_item_new_with_label("All Spatial Effects");
-    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(effects_item_), TRUE);
-    g_signal_connect(effects_item_, "toggled", G_CALLBACK(on_toggle_effects), this);
-    gtk_menu_shell_append(GTK_MENU_SHELL(menu_), effects_item_);
-
     // Presets submenu
     GtkWidget* item_presets = gtk_menu_item_new_with_label("Presets");
     GtkWidget* presets_menu = gtk_menu_new();
@@ -49,9 +45,13 @@ void GuiTray::build() {
 
     for (const auto& preset : g_presets) {
         std::ostringstream ss;
+        ss.imbue(std::locale::classic());
         ss << preset.name << " (" << std::fixed << std::setprecision(0) << preset.freq_hz << " Hz, "
-           << std::setprecision(1) << preset.level_db << " dB, "
-           << std::setprecision(0) << preset.delay_us << " µs)";
+           << std::setprecision(1) << preset.level_db << " dB";
+        if (preset.delay_us > 0.5f) {
+            ss << ", +" << std::setprecision(0) << preset.delay_us << " µs";
+        }
+        ss << ")";
         GtkWidget* it = gtk_menu_item_new_with_label(ss.str().c_str());
         g_signal_connect(it, "activate", G_CALLBACK(CrossfeedGuiApp::on_preset_button_clicked), const_cast<CrossfeedPreset*>(&preset));
         gtk_menu_shell_append(GTK_MENU_SHELL(presets_menu), it);
@@ -108,10 +108,14 @@ void GuiTray::apply_running(const GuiEngineState& state) {
     }
     if (status_item_) {
         std::ostringstream t_stat;
+        t_stat.imbue(std::locale::classic());
         t_stat << "Crossfeed: " << (state.enabled ? "Active (" : "Bypassed (")
                << std::fixed << std::setprecision(1) << state.level_db << " dB, "
-               << std::setprecision(0) << state.freq_hz << " Hz, "
-               << (state.advanced_effects ? "All Effects)" : "Pure Crossfeed)");
+               << std::setprecision(0) << state.freq_hz << " Hz";
+        if (state.delay_us > 0.5f) {
+            t_stat << ", +" << std::setprecision(0) << state.delay_us << " µs";
+        }
+        t_stat << ")";
         if (state.output_state == "waiting") t_stat.str("Crossfeed: Waiting for output");
         else if (state.output_state == "reconnecting") t_stat.str("Crossfeed: Reconnecting output");
         gtk_menu_item_set_label(GTK_MENU_ITEM(status_item_), t_stat.str().c_str());
@@ -123,17 +127,12 @@ void GuiTray::apply_running(const GuiEngineState& state) {
         gtk_widget_set_sensitive(toggle_item_, TRUE);
         gtk_menu_item_set_label(GTK_MENU_ITEM(toggle_item_), state.enabled ? "Bypass Filter" : "Enable Filter");
     }
-    if (effects_item_) {
-        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(effects_item_), state.advanced_effects);
-        gtk_widget_set_sensitive(effects_item_, state.enabled);
-    }
 }
 
 void GuiTray::maybe_notify() {
-    // First run only: tell the user audio keeps playing from the tray.
     if (app_.preview_mode || notice_done_ || !indicator_ || !app_.g_app) return;
     notice_done_ = true;
-    if (load_notice_shown()) return;
+    if (CrossfeedGuiApp::load_gui_bool("tray_notice_shown")) return;
     GNotification* note = g_notification_new("Crossfeed is running in the tray");
     g_notification_set_body(note,
         "Closing the window hides it; your audio keeps playing. "
@@ -141,27 +140,7 @@ void GuiTray::maybe_notify() {
     g_notification_set_priority(note, G_NOTIFICATION_PRIORITY_LOW);
     g_application_send_notification(G_APPLICATION(app_.g_app), "crossfeed-tray-hint", note);
     g_object_unref(note);
-    // A failed preference save only means the hint may reappear next launch.
-    (void)save_notice_shown(true);
-}
-
-gboolean GuiTray::load_notice_shown() {
-    GKeyFile* file = g_key_file_new();
-    g_key_file_load_from_file(file, (Config::get_config_dir() + "/gui.ini").c_str(), G_KEY_FILE_NONE, nullptr);
-    const gboolean shown = g_key_file_get_boolean(file, "Interface", "tray_notice_shown", nullptr);
-    g_key_file_unref(file);
-    return shown;
-}
-
-bool GuiTray::save_notice_shown(bool shown) {
-    if (g_mkdir_with_parents(Config::get_config_dir().c_str(), 0700) != 0) return false;
-    const std::string path = Config::get_config_dir() + "/gui.ini";
-    GKeyFile* file = g_key_file_new();
-    g_key_file_load_from_file(file, path.c_str(), G_KEY_FILE_NONE, nullptr);
-    g_key_file_set_boolean(file, "Interface", "tray_notice_shown", shown);
-    const bool saved = g_key_file_save_to_file(file, path.c_str(), nullptr);
-    g_key_file_unref(file);
-    return saved;
+    (void)CrossfeedGuiApp::save_gui_bool("tray_notice_shown", true);
 }
 
 void GuiTray::on_show_window(GtkWidget* /*item*/, gpointer user_data) {
@@ -176,16 +155,6 @@ void GuiTray::on_show_window(GtkWidget* /*item*/, gpointer user_data) {
 
 void GuiTray::on_toggle(GtkWidget* /*item*/, gpointer user_data) {
     static_cast<GuiTray*>(user_data)->app_.toggle_enabled();
-}
-
-void GuiTray::on_toggle_effects(GtkCheckMenuItem* item, gpointer user_data) {
-    auto* tray = static_cast<GuiTray*>(user_data);
-    CrossfeedGuiApp& app = tray->app_;
-    if (app.suppress_events) return;
-    const gboolean active = gtk_check_menu_item_get_active(item);
-    app.state.advanced_effects = active;
-    const bool en = app.master_switch ? gtk_switch_get_active(GTK_SWITCH(app.master_switch)) : app.state.enabled;
-    app.apply_current_ui_params(en);
 }
 
 void GuiTray::on_engine_action(GtkWidget* /*item*/, gpointer user_data) {

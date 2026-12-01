@@ -30,12 +30,8 @@ public:
     void maybe_notify();
 
 private:
-    static gboolean load_notice_shown();
-    static bool save_notice_shown(bool shown);
-
     static void on_show_window(GtkWidget* item, gpointer user_data);
     static void on_toggle(GtkWidget* item, gpointer user_data);
-    static void on_toggle_effects(GtkCheckMenuItem* item, gpointer user_data);
     static void on_engine_action(GtkWidget* item, gpointer user_data);
 
     CrossfeedGuiApp& app_;
@@ -43,7 +39,6 @@ private:
     GtkWidget* menu_ = nullptr;
     GtkWidget* status_item_ = nullptr;
     GtkWidget* toggle_item_ = nullptr;
-    GtkWidget* effects_item_ = nullptr;
     GtkWidget* engine_item_ = nullptr;
     bool notice_done_ = false; // Main thread only.
 };

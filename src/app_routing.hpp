@@ -9,6 +9,7 @@
 #include "protocol.hpp"
 #include <cstdio>
 #include <set>
+#include <strings.h>
 
 namespace crossfeed {
 
@@ -47,11 +48,17 @@ inline bool query_sink_inputs(std::vector<SinkInput>& out) {
     return true;
 }
 
-// An input is excluded when any of its identities matches the exclusion list.
+// An input is excluded when any of its identities matches the exclusion list (case-insensitive).
 inline bool input_excluded(const SinkInput& input, const std::set<std::string>& excluded) {
     if (excluded.empty()) return false;
-    return excluded.count(input.app_name) || excluded.count(input.process) ||
-           excluded.count(input.node_name);
+    for (const auto& ex : excluded) {
+        if ((!input.app_name.empty() && strcasecmp(ex.c_str(), input.app_name.c_str()) == 0) ||
+            (!input.process.empty() && strcasecmp(ex.c_str(), input.process.c_str()) == 0) ||
+            (!input.node_name.empty() && strcasecmp(ex.c_str(), input.node_name.c_str()) == 0)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Apply the routing policy: move every non-excluded foreign input into

@@ -7,18 +7,16 @@
 
 using namespace crossfeed;
 
-static void test_flat_mono_window() {
+static void test_complementary_and_dc_separation() {
     for (const auto& preset : g_presets) {
         for (float rate : {44100.f, 48000.f, 96000.f}) {
             CrossfeedDSP dsp;
-            assert(dsp.set_all_params(rate, preset.level_db, preset.freq_hz, preset.delay_us,
-                preset.phase_apf_hz, preset.center_trim_db, preset.shadow_hz, true, true));
-            auto p = dsp.get_params();
-            p.legacy_voicing = false;
-            assert(dsp.set_snapshot(p));
-            p = dsp.get_params();
-            assert(!p.legacy_voicing && p.cross_gain <= FLAT_MONO_MAX_CROSS + 1e-9f);
-            assert(p.dir_coeffs.b0 == 1.0f && p.dir_coeffs.a1 == 0.0f); // Flat direct tap.
+            assert(dsp.set_all_params(rate, preset.level_db, preset.freq_hz, preset.delay_us, true));
+            const auto p = dsp.get_params();
+            const auto dc = response_at(p, 0.0);
+            const double dc_sep_db = 20.0 * std::log10(std::abs(dc.direct) / std::max(1e-12, std::abs(dc.cross)));
+            assert(std::abs(dc_sep_db - std::abs(double(preset.level_db))) < 0.01);
+
             double lo = 1e9, hi = -1e9;
             for (int i = 0; i <= 450; ++i) {
                 const double f = 100.0 * std::pow(100.0, i / 450.0); // 100 Hz - 10 kHz
@@ -26,46 +24,28 @@ static void test_flat_mono_window() {
                 lo = std::min(lo, db);
                 hi = std::max(hi, db);
             }
-            const double center = (lo + hi) / 2.0;
-            const double worst = std::max(hi - center, center - lo);
-            if (worst > 1.5) { std::printf("FAIL %s %.0f Hz: %.2f\n", preset.id, rate, worst); assert(false); }
+            if (preset.delay_us == 0.f) {
+                assert(std::abs(lo) < 0.001 && std::abs(hi) < 0.001);
+            } else {
+                const double center = (lo + hi) / 2.0;
+                const double worst = std::max(hi - center, center - lo);
+                if (worst > 1.5) { std::printf("FAIL %s %.0f Hz: %.2f\n", preset.id, rate, worst); assert(false); }
+            }
         }
     }
 }
 
-static void test_legacy_golden() {
-    // Frozen golden capture of the legacy Jan Meier coefficients @ 48 kHz.
-    // Exact float equality against %.9g round-trips of the historical bits;
-    // test_dsp additionally pins the characterized -5.6 dB @ 410 Hz dip.
-    CrossfeedDSP dsp;
-    assert(dsp.set_all_params(48000.0f, -9.5f, 650.0f, 280.0f, 1500.0f, -1.5f, 3200.0f, true, true));
-    const auto p = dsp.get_params();
-    assert(p.legacy_voicing);
-    assert(p.dir_coeffs.b0 == 0.994512498f);
-    assert(p.dir_coeffs.b1 == -1.87481892f);
-    assert(p.dir_coeffs.b2 == 0.886516869f);
-    assert(p.dir_coeffs.a1 == -1.8741951f);
-    assert(p.dir_coeffs.a2 == 0.88165319f);
-    assert(p.cross_coeffs.b0 == 0.00166709116f);
-    assert(p.cross_coeffs.a1 == -1.83667994f);
-    assert(p.cross_coeffs.a2 == 0.843348265f);
-    assert(p.gain2 == 0.334965438f);
-    assert(p.cross_gain == p.gain2); // Legacy: effective gain equals the blend.
-}
-
 int main() {
-    test_flat_mono_window();
-    test_legacy_golden();
+    test_complementary_and_dc_separation();
     // Compare the GUI's closed-form model with actual float DSP impulses, across
-    // presets, modes, rates and fractional delays. No GTK/audio server required.
+    // presets, extra delays, rates and fractional delays. No GTK/audio server required.
     constexpr size_t frames = 32768;
     for (float rate : {8000.f, 44100.f, 48000.f, 96000.f, 192000.f}) {
         for (const auto& preset : g_presets) {
-            for (bool advanced : {false, true}) {
+            for (float delay_us : {preset.delay_us, 280.0f}) {
                 CrossfeedDSP dsp;
-                assert(dsp.set_all_params(rate, preset.level_db, preset.freq_hz,
-                    preset.delay_us, preset.phase_apf_hz, preset.center_trim_db,
-                    preset.shadow_hz, advanced, true));
+                dsp.set_preamp_db(-6.0f);
+                assert(dsp.set_all_params(rate, preset.level_db, preset.freq_hz, delay_us, true));
                 const auto params = dsp.get_params();
                 std::vector<float> in(2 * frames), out(2 * frames);
                 in[0] = 1;
@@ -83,11 +63,10 @@ int main() {
                 }
                 auto bypass = params;
                 bypass.enabled = false;
-                const double trim = advanced ? params.center_trim_db : 0;
-                assert(std::abs(response_at(bypass, 410).mono_db() - trim) < 1e-5);
-                assert(std::abs(response_at(bypass, 410).side_db() - trim) < 1e-5);
+                assert(std::abs(response_at(bypass, 410).mono_db() - params.preamp_db) < 1e-4);
+                assert(std::abs(response_at(bypass, 410).side_db() - params.preamp_db) < 1e-4);
             }
         }
     }
-    std::cout << "PASS: GUI response matches DSP impulses across all presets, modes and 8–192 kHz; bypass is flat.\n";
+    std::cout << "PASS: GUI response matches DSP impulses across all presets, delays and 8–192 kHz; bypass matches preamp.\n";
 }

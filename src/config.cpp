@@ -1,12 +1,14 @@
 #include "config.hpp"
 #include "dsp.hpp"
 #include "protocol.hpp"
+#include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <locale>
 #include <sstream>
-#include <iostream>
-#include <sys/stat.h>
 #include <unistd.h>
 
 namespace crossfeed {
@@ -35,15 +37,22 @@ std::string Config::get_socket_path() {
     return get_config_dir() + "/crossfeed.sock";
 }
 
-static void ensure_dir(const std::string& path) {
-    mkdir(path.c_str(), 0755);
+static bool ensure_dir(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    return !ec;
+}
+
+bool Config::is_valid_app_name(const std::string& name) {
+    return !name.empty() && name.size() <= 64 &&
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.+()") ==
+               std::string::npos;
 }
 
 // Accepts the routing port-name alphabet (see is_valid_port_name in
 // pipewire_backend.cpp) plus commas for ALSA device names such as
 // hw:Loopback,1,1. Quotes, backslashes, and control characters are rejected
-// so saved JSON can never be corrupted. Duplicated here so config stays
-// linkable without PipeWire headers.
+// so saved JSON can never be corrupted.
 static bool safe_config_string(const std::string& value) {
     if (value.empty() || value.length() > 256) return false;
     for (char c : value) {
@@ -66,14 +75,12 @@ bool Config::load_state(ConfigState& state) {
     buffer << file.rdbuf();
     std::string content = buffer.str();
 
-    // One strict parse; absent or wrong-typed fields keep their defaults.
+    // One strict parse; absent, removed legacy, or wrong-typed fields keep defaults.
     protocol::Json doc;
     if (!protocol::parse(content, doc) || doc.type != protocol::Json::Type::Object) return true;
 
     state.enabled = doc.flag("enabled", state.enabled);
 
-    // Numeric fields clamp to their DSP ranges at load, like preamp; the DSP
-    // revalidates (including the rate ceiling) when they are applied.
     const auto float_field = [&](const char* key, float& target, float low, float high) {
         if (const protocol::Json* field = doc.find(key); field && field->type == protocol::Json::Type::Number) {
             const float value = static_cast<float>(field->number);
@@ -84,13 +91,8 @@ bool Config::load_state(ConfigState& state) {
     float_field("level_db", state.level_db, MIN_LEVEL_DB, MAX_LEVEL_DB);
     float_field("freq_hz", state.freq_hz, MIN_FREQ_HZ, MAX_FREQ_HZ);
     float_field("delay_us", state.delay_us, MIN_DELAY_US, MAX_DELAY_US);
-    float_field("phase_apf_hz", state.phase_apf_hz, MIN_PHASE_APF_HZ, MAX_PHASE_APF_HZ);
-    float_field("center_trim_db", state.center_trim_db, MIN_CENTER_TRIM_DB, MAX_CENTER_TRIM_DB);
-    float_field("shadow_hz", state.shadow_hz, MIN_SHADOW_HZ, MAX_SHADOW_HZ);
 
-    state.advanced_effects = doc.flag("advanced_effects", state.advanced_effects);
     state.limiter = doc.flag("limiter", state.limiter);
-    state.legacy_voicing = doc.flag("legacy_voicing", state.legacy_voicing);
 
     if (const std::string value = doc.text("backend", ""); !value.empty()) state.backend = value;
     if (const std::string value = doc.text("target_sink", ""); !value.empty()) state.target_sink = value;
@@ -100,7 +102,7 @@ bool Config::load_state(ConfigState& state) {
         for (const auto& entry : apps->array) {
             if (entry.type != protocol::Json::Type::String || entry.string.empty()) continue;
             if (state.excluded_apps.size() >= 32) break;
-            if (safe_config_string(entry.string) &&
+            if (Config::is_valid_app_name(entry.string) &&
                 std::find(state.excluded_apps.begin(), state.excluded_apps.end(), entry.string) ==
                     state.excluded_apps.end())
                 state.excluded_apps.push_back(entry.string);
@@ -126,14 +128,8 @@ bool Config::load_state(ConfigState& state) {
 }
 
 bool Config::save_state(const ConfigState& state) {
-    ensure_dir(get_config_dir());
+    if (!ensure_dir(get_config_dir())) return false;
     std::string path = get_state_file_path();
-    std::string tmp_path = path + ".tmp";
-
-    std::ofstream file(tmp_path);
-    if (!file.is_open()) {
-        return false;
-    }
 
     // Reject malformed device/backend strings by falling back to defaults, so
     // one bad value can never corrupt the saved state for every other field.
@@ -142,35 +138,48 @@ bool Config::save_state(const ConfigState& state) {
     const std::string alsa_in = safe_config_string(state.alsa_in_device) ? state.alsa_in_device : "default";
     std::string excluded_json = "[";
     for (size_t i = 0; i < state.excluded_apps.size() && i < 32; ++i) {
-        if (!safe_config_string(state.excluded_apps[i])) continue;
+        if (!Config::is_valid_app_name(state.excluded_apps[i])) continue;
         if (excluded_json.size() > 1) excluded_json += ",";
         excluded_json += "\"" + protocol::escape(state.excluded_apps[i]) + "\"";
     }
     excluded_json += "]";
 
-    file << "{\n"
-         << "  \"enabled\": " << (state.enabled ? "true" : "false") << ",\n"
-         << "  \"preamp_db\": " << state.preamp_db << ",\n"
-         << "  \"level_db\": " << state.level_db << ",\n"
-         << "  \"freq_hz\": " << state.freq_hz << ",\n"
-         << "  \"delay_us\": " << state.delay_us << ",\n"
-         << "  \"phase_apf_hz\": " << state.phase_apf_hz << ",\n"
-         << "  \"center_trim_db\": " << state.center_trim_db << ",\n"
-         << "  \"shadow_hz\": " << state.shadow_hz << ",\n"
-         << "  \"advanced_effects\": " << (state.advanced_effects ? "true" : "false") << ",\n"
-         << "  \"limiter\": " << (state.limiter ? "true" : "false") << ",\n"
-         << "  \"legacy_voicing\": " << (state.legacy_voicing ? "true" : "false") << ",\n"
-         << "  \"backend\": \"" << backend << "\",\n"
-         << "  \"target_sink\": \"" << target_sink << "\",\n"
-         << "  \"alsa_in_device\": \"" << alsa_in << "\",\n"
-         << "  \"excluded_apps\": " << excluded_json << ",\n"
-         << "  \"sample_rate\": " << state.sample_rate << ",\n"
-         << "  \"buffer_frames\": " << state.buffer_frames << "\n"
-         << "}\n";
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    ss << "{\n"
+       << "  \"enabled\": " << (state.enabled ? "true" : "false") << ",\n"
+       << "  \"preamp_db\": " << state.preamp_db << ",\n"
+       << "  \"level_db\": " << state.level_db << ",\n"
+       << "  \"freq_hz\": " << state.freq_hz << ",\n"
+       << "  \"delay_us\": " << state.delay_us << ",\n"
+       << "  \"limiter\": " << (state.limiter ? "true" : "false") << ",\n"
+       << "  \"backend\": \"" << backend << "\",\n"
+       << "  \"target_sink\": \"" << target_sink << "\",\n"
+       << "  \"alsa_in_device\": \"" << alsa_in << "\",\n"
+       << "  \"excluded_apps\": " << excluded_json << ",\n"
+       << "  \"sample_rate\": " << state.sample_rate << ",\n"
+       << "  \"buffer_frames\": " << state.buffer_frames << "\n"
+       << "}\n";
+    const std::string text = ss.str();
 
-    file.close();
-    rename(tmp_path.c_str(), path.c_str());
-    return true;
+    std::string tmp_path = path + ".tmp-XXXXXX";
+    const int fd = mkstemp(tmp_path.data());
+    if (fd < 0) return false;
+    size_t offset = 0;
+    while (offset < text.size()) {
+        const ssize_t n = write(fd, text.data() + offset, text.size() - offset);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        offset += static_cast<size_t>(n);
+    }
+    const bool complete = offset == text.size() && fsync(fd) == 0;
+    const bool closed = close(fd) == 0;
+    const bool ok = complete && closed && rename(tmp_path.c_str(), path.c_str()) == 0;
+    if (!ok) unlink(tmp_path.c_str());
+    return ok;
 }
 
 } // namespace crossfeed

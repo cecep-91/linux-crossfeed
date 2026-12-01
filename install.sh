@@ -38,7 +38,8 @@ if [ -z "$SRC_DIR" ] || [ ! -f "$SRC_DIR/data/crossfeed.desktop" ]; then
     tar -xzf "$TMP_SRC/source.tar.gz" -C "$TMP_SRC"
     EXTRACTED_DIR=$(find "$TMP_SRC" -mindepth 1 -maxdepth 1 -type d | head -n 1)
     if [ -n "$EXTRACTED_DIR" ] && [ -f "$EXTRACTED_DIR/install.sh" ]; then
-        exec /bin/sh "$EXTRACTED_DIR/install.sh" "$@"
+        /bin/sh "$EXTRACTED_DIR/install.sh" "$@"
+        exit $?
     else
         echo "error: Failed to unpack installer archive." >&2
         exit 1
