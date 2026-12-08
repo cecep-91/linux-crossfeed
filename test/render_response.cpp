@@ -3,12 +3,14 @@
 #include <complex>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <vector>
 
 int main() {
     constexpr size_t frames = 16384;
     constexpr double rate = 48000;
     constexpr double pi = 3.14159265358979323846;
+    std::cout.imbue(std::locale::classic());
     std::cout << std::setprecision(8) << "{\"rate\":48000,\"frames\":16384,\"presets\":[";
     bool first = true;
     for (const auto& p : crossfeed::g_presets) {

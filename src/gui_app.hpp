@@ -17,24 +17,22 @@
 #include "user_presets.hpp"
 #include <gtk/gtk.h>
 #include <gdk/gdkkeysyms.h>
-#include <libayatana-appindicator/app-indicator.h>
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <limits.h>
 #include <locale>
 #include <memory>
-#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #if !GLIB_CHECK_VERSION(2, 74, 0)
@@ -99,6 +97,16 @@ public:
     GtkWidget* workspace_switcher = nullptr;
     const CrossfeedPreset* hovered_preset = nullptr;
     GtkWidget* preset_desc_label = nullptr;
+    GtkWidget* preset_combo = nullptr;
+    GtkWidget* preset_state_badge = nullptr;
+    GtkWidget* mode_badge_label = nullptr;
+    GtkWidget* reset_button_ = nullptr;
+
+    // Preset dirty/modified lineage tracking (GUI thread only).
+    std::string base_preset_name_ = "Jan Meier";
+    std::string active_user_preset_name_;
+    FilterParams active_user_preset_params_;
+    bool has_active_user_preset_ = false;
 
     // Status display widgets
     GtkWidget* status_dot_label = nullptr;
@@ -107,19 +115,24 @@ public:
     GtkWidget* backend_val_label = nullptr;
     GtkWidget* target_val_label = nullptr;
     GtkWidget* latency_val_label = nullptr;
+    GtkWidget* status_restart_button_ = nullptr;
+    GtkWidget* status_stop_button_ = nullptr;
     GtkApplication* g_app = nullptr;
 
     // Header menu and presets tracking
     GtkWidget* menu_button = nullptr;
     std::vector<std::pair<const CrossfeedPreset*, GtkWidget*>> preset_buttons;
     guint slider_ipc_timeout_id = 0;
+    uint64_t param_edit_seq_ = 0; // Monotonic UI edit counter preventing stale poll snap-back.
 
     // Update workers are owned and joined at destruction.
+    // alive_flag_ is true while this CrossfeedGuiApp is alive and set to false
+    // at the start of ~CrossfeedGuiApp() so stale idle/bridge replies drop.
     std::thread update_check_thread_;
     std::thread upgrade_thread_;
     bool update_check_in_flight_ = false; // Main thread only.
     bool upgrade_in_flight_ = false;      // Main thread only.
-    std::shared_ptr<std::atomic<bool>> alive_flag_ = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> alive_flag_ = std::make_shared<std::atomic<bool>>(true);
     time_t binary_mtime_ = 0;
     ino_t binary_inode_ = 0;
     int binary_check_counter_ = 0;
@@ -127,7 +140,7 @@ public:
     GtkWidget* update_banner_ = nullptr;
 
     // Engine bridge: socket I/O and engine subprocess control run on one
-    // worker; replies are marshalled back with a 20 ms drain timer.
+    // worker; replies are marshalled back with an on-demand 20 ms drain timer.
     GuiBridge bridge_;
     bool poll_in_flight_ = false;         // Main thread only.
     bool engine_action_pending_ = false;  // Main thread only.
@@ -148,6 +161,8 @@ public:
     guint poll_timeout_id = 0;
     guint meters_poll_id = 0;       // Fast 40 ms meter poll; comparison card only.
     bool meters_in_flight_ = false; // Main thread only.
+    bool meters_reset_pending_ = false;
+    std::string last_meters_resp_;
     bool preview_mode = false;
     GuiEngineState state;
     bool suppress_events = false;
@@ -178,6 +193,9 @@ public:
     GtkWidget* library_label = nullptr;
     GtkWidget* library_preview_label = nullptr;
     GtkWidget* library_load_button = nullptr;
+    GtkWidget* library_save_button = nullptr;
+    GtkWidget* library_more_button = nullptr;
+    GtkWidget* library_more_menu = nullptr;
     std::vector<GtkWidget*> library_selection_actions;
     std::vector<UserPreset> user_presets;
     std::string library_error;
@@ -199,6 +217,7 @@ public:
     void start_engine();
     void stop_engine(bool wait_for_exit = true);
     void restart_engine();
+    void schedule_param_sync();
     void send_current_params_to_engine();
     static gboolean on_slider_debounce_timeout(gpointer user_data);
     void update_preset_and_subtitle();
@@ -213,6 +232,7 @@ public:
     void apply_current_ui_params(bool en);
     static void on_any_slider_changed(GtkAdjustment* adj, gpointer user_data);
     static void on_preset_button_clicked(GtkWidget* button, gpointer user_data);
+    static void on_preset_combo_changed(GtkComboBox* combo, gpointer user_data);
     static void on_reset_defaults_clicked(GtkWidget* widget, gpointer user_data);
     void run_gui_upgrade();
     static void on_check_updates_clicked(GtkWidget* widget, gpointer user_data);
@@ -240,7 +260,9 @@ public:
     // ---- src/ui/window.cpp: window, header, menus, tray, controls --------
     void build_ui(GtkApplication* app_param = nullptr);
     static void add_class(GtkWidget* widget, const char* name);
+    static void remove_class(GtkWidget* widget, const char* name);
     static GtkWidget* make_label(const char* text, const char* style = nullptr);
+    static GtkWidget* make_pill(const char* text, const char* style = "cf-pill");
     static GtkWidget* make_card();
     static void install_style();
     static std::string format_step(double val, int digits);

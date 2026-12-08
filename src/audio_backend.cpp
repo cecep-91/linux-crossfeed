@@ -27,9 +27,22 @@ static bool has_pipewire_server() {
 }
 
 static bool has_pulse_server() {
-    if (std::getenv("PULSE_SERVER")) return true;
-    const std::string pulse_sock = runtime_dir() + "/pulse/native";
-    struct stat st;
+    if (const char* server = std::getenv("PULSE_SERVER"); server && *server) {
+        const std::string s(server);
+        struct stat st{};
+        if (s.rfind("unix:", 0) == 0) {
+            return stat(s.c_str() + 5, &st) == 0;
+        }
+        if (s.front() == '/') {
+            return stat(s.c_str(), &st) == 0;
+        }
+        return true; // Remote TCP address.
+    }
+    const char* pulse_dir = std::getenv("PULSE_RUNTIME_PATH");
+    const std::string pulse_sock = (pulse_dir && *pulse_dir)
+        ? std::string(pulse_dir) + "/native"
+        : runtime_dir() + "/pulse/native";
+    struct stat st{};
     return (stat(pulse_sock.c_str(), &st) == 0);
 }
 
@@ -40,7 +53,7 @@ std::unique_ptr<AudioBackend> create_backend(const std::string& name) {
         return std::make_unique<PulseBackend>();
     } else if (name == "alsa") {
         return std::make_unique<AlsaBackend>();
-    } else { // "auto"
+    } else if (name == "auto" || name.empty()) {
         if (has_pipewire_server()) {
             std::cout << "[crossfeed] PipeWire server detected. Using Native In-Line Filter." << std::endl;
             return std::make_unique<PipeWireBackend>();
@@ -52,6 +65,7 @@ std::unique_ptr<AudioBackend> create_backend(const std::string& name) {
             return std::make_unique<AlsaBackend>();
         }
     }
+    return nullptr;
 }
 
 } // namespace crossfeed

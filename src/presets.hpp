@@ -40,29 +40,57 @@ inline const CrossfeedPreset* find_preset(const std::string& query) {
         return res;
     };
 
-    std::string q = normalize(query);
+    const std::string q = normalize(query);
     if (q.empty()) return nullptr;
 
+    // 1. Exact ID or normalized display-name match first.
     for (const auto& p : g_presets) {
-        std::string pid = normalize(p.id);
-        std::string pname = normalize(p.name);
-
-        if (q == pid || pname.find(q) != std::string::npos || q.find(pid) != std::string::npos) {
+        if (q == normalize(p.id) || q == normalize(p.name)) {
             return &p;
+        }
+    }
+    // 2. Prefix match (>= 2 alphanumeric chars, e.g. "jm").
+    if (q.size() >= 2) {
+        for (const auto& p : g_presets) {
+            const std::string pid = normalize(p.id);
+            const std::string pname = normalize(p.name);
+            if (pid.rfind(q, 0) == 0 || pname.rfind(q, 0) == 0) {
+                return &p;
+            }
+        }
+    }
+    // 3. Substring match inside ID or display name (>= 3 alphanumeric chars, e.g. "diffuse").
+    if (q.size() >= 3) {
+        for (const auto& p : g_presets) {
+            const std::string pid = normalize(p.id);
+            const std::string pname = normalize(p.name);
+            if (pname.find(q) != std::string::npos || pid.find(q) != std::string::npos) {
+                return &p;
+            }
         }
     }
     return nullptr;
 }
 
 inline const CrossfeedPreset* detect_active_preset(float level, float freq, float delay) {
+    if (!std::isfinite(level) || !std::isfinite(freq) || !std::isfinite(delay)) {
+        return nullptr;
+    }
+    const CrossfeedPreset* best = nullptr;
+    float best_score = 1e9f;
     for (const auto& p : g_presets) {
-        if (std::abs(p.level_db - level) < 0.2f &&
-            std::abs(p.freq_hz - freq) < 6.0f &&
-            std::abs(p.delay_us - delay) < 6.0f) {
-            return &p;
+        const float dl = std::abs(p.level_db - level);
+        const float df = std::abs(p.freq_hz - freq);
+        const float dd = std::abs(p.delay_us - delay);
+        if (dl < 0.2f && df < 6.0f && dd < 6.0f) {
+            const float score = (dl / 0.2f) + (df / 6.0f) + (dd / 6.0f);
+            if (score < best_score) {
+                best_score = score;
+                best = &p;
+            }
         }
     }
-    return nullptr;
+    return best;
 }
 
 } // namespace crossfeed

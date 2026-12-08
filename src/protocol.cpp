@@ -12,8 +12,14 @@ namespace crossfeed::protocol {
 namespace {
 
 locale_t classic_c_locale() {
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-    return loc;
+    struct ClassicLocale {
+        locale_t loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+        ~ClassicLocale() {
+            if (loc) freelocale(loc);
+        }
+    };
+    static const ClassicLocale instance;
+    return instance.loc;
 }
 
 double parse_classic_double(const char* text) {
@@ -251,35 +257,39 @@ void dump_number(double value, std::string& out) {
         out += "null"; // JSON cannot carry NaN or infinities.
         return;
     }
+    const double abs_val = std::fabs(value);
     std::ostringstream ss;
     ss.imbue(std::locale::classic());
     // Prefer plain decimal notation: integral values without a fraction,
-    // then fixed precision until the value round-trips.
-    if (std::fabs(value) < 1e15 && value == static_cast<double>(static_cast<long long>(value))) {
+    // then fixed precision for normal magnitudes until the value round-trips.
+    if (abs_val < 1e15 && value == static_cast<double>(static_cast<long long>(value))) {
         ss << static_cast<long long>(value);
         out += ss.str();
         return;
     }
     std::string formatted;
-    ss << std::fixed;
-    for (int precision = 1; precision <= 60; ++precision) {
-        ss.str("");
-        ss.clear();
-        ss << std::setprecision(precision) << value;
-        formatted = ss.str();
-        if (parse_classic_double(formatted.c_str()) == value) break;
-    }
-    if (parse_classic_double(formatted.c_str()) != value) {
-        // Extreme magnitudes only: fall back to general notation.
-        std::ostringstream gs;
-        gs.imbue(std::locale::classic());
-        for (int precision = 1; precision <= 17; ++precision) {
-            gs.str("");
-            gs.clear();
-            gs << std::setprecision(precision) << value;
-            formatted = gs.str();
-            if (parse_classic_double(formatted.c_str()) == value) break;
+    if (abs_val >= 1e-6 && abs_val < 1e15) {
+        ss << std::fixed;
+        for (int precision = 1; precision <= 22; ++precision) {
+            ss.str("");
+            ss.clear();
+            ss << std::setprecision(precision) << value;
+            formatted = ss.str();
+            if (parse_classic_double(formatted.c_str()) == value) {
+                out += formatted;
+                return;
+            }
         }
+    }
+    // Extreme magnitudes or deep sub-decimal fractions: use general notation.
+    std::ostringstream gs;
+    gs.imbue(std::locale::classic());
+    for (int precision = 1; precision <= 17; ++precision) {
+        gs.str("");
+        gs.clear();
+        gs << std::setprecision(precision) << value;
+        formatted = gs.str();
+        if (parse_classic_double(formatted.c_str()) == value) break;
     }
     out += formatted;
 }

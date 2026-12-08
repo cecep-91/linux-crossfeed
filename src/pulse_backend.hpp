@@ -23,6 +23,7 @@ public:
     std::string get_backend_name() const override { return "PulseAudio/PipeWire-Pulse"; }
     uint32_t get_reported_latency_us() const override { return reported_latency_us_.load(std::memory_order_relaxed); }
     std::string get_active_target() const override { return active_target_; }
+    std::string get_requested_target() const override { return requested_target_.empty() ? "auto" : requested_target_; }
     uint32_t get_sample_rate() const override { return sample_rate_; }
     uint32_t get_buffer_frames() const override { return buffer_frames_; }
     bool is_running() const override { return running_.load(); }

@@ -2,17 +2,62 @@
 
 #include "response.hpp"
 #include <gtk/gtk.h>
+#include <gdk/gdkkeysyms.h>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <string>
 
 namespace crossfeed {
 
-// GTK-thread-only chart. Coefficients and curve points are cached on parameter
-// changes; repainting never touches the engine or the real-time audio thread.
+// Shared theme-color contrast utilities (GTK-thread only; never hardcodes
+// unthemed light-only or dark-only palettes).
+namespace detail {
+
+inline double relative_luminance(const GdkRGBA& c) {
+    const auto lin = [](double v) {
+        v = std::clamp(v, 0.0, 1.0);
+        return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(c.red) + 0.7152 * lin(c.green) + 0.0722 * lin(c.blue);
+}
+
+inline double contrast_ratio(const GdkRGBA& a, const GdkRGBA& b) {
+    const double la = relative_luminance(a);
+    const double lb = relative_luminance(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+inline GdkRGBA ensure_contrast(GdkRGBA color, const GdkRGBA& bg, const GdkRGBA& fg, double min_ratio) {
+    for (int i = 0; i < 16; ++i) {
+        if (contrast_ratio(color, bg) >= min_ratio) break;
+        color.red += 0.16 * (fg.red - color.red);
+        color.green += 0.16 * (fg.green - color.green);
+        color.blue += 0.16 * (fg.blue - color.blue);
+    }
+    return color;
+}
+
+inline GdkRGBA lookup_theme_color(GtkStyleContext* style, const char* name, const GdkRGBA& fallback) {
+    GdkRGBA out{};
+    if (gtk_style_context_lookup_color(style, name, &out)) return out;
+    return fallback;
+}
+
+} // namespace detail
+
+// GTK-thread-only steady-state filter frequency-response chart.
+// Reuses prepared DSP coefficients (including fractional delay); repainting
+// never touches the engine or the real-time audio thread.
 class ResponseGraph {
 public:
+    static constexpr double LEFT_PAD = 54.0;
+    static constexpr double RIGHT_PAD = 20.0;
+    static constexpr double TOP_PAD = 30.0;
+    static constexpr double BOTTOM_PAD = 28.0;
+
     GtkWidget* widget = nullptr;
     FilterParams params;
     struct Point { double frequency, mono, side, phase_deg, delay_us; };
@@ -25,10 +70,12 @@ public:
     double lower_db = -12.0;
     double upper_db = 3.0;
 
-    // Real-time interactive cursor state
+    // Interactive pointer & keyboard inspection state
     bool is_hovering = false;
+    bool has_focus = false;
     bool hovering_crossover = false;
     bool dragging_crossover = false;
+    double focus_freq = DEFAULT_FREQ_HZ;
     std::function<void(double frequency)> crossover_callback = nullptr;
     const char* last_cursor_ = nullptr;
     double hover_x = -1.0;
@@ -38,16 +85,25 @@ public:
 
     GtkWidget* create() {
         widget = gtk_drawing_area_new();
-        gtk_widget_set_size_request(widget, 280, 150);
+        gtk_widget_set_size_request(widget, 280, 162);
         gtk_widget_set_hexpand(widget, TRUE);
-        gtk_widget_add_events(widget, GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+        gtk_widget_set_can_focus(widget, TRUE);
+        gtk_widget_add_events(widget,
+            GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
+            GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+            GDK_KEY_PRESS_MASK | GDK_FOCUS_CHANGE_MASK);
         gtk_widget_set_has_tooltip(widget, TRUE);
-        atk_object_set_name(gtk_widget_get_accessible(widget), "Frequency response");
+        atk_object_set_name(gtk_widget_get_accessible(widget),
+                            "Steady-state filter frequency response chart");
+        atk_object_set_role(gtk_widget_get_accessible(widget), ATK_ROLE_CHART);
         g_signal_connect(widget, "draw", G_CALLBACK(draw), this);
         g_signal_connect(widget, "motion-notify-event", G_CALLBACK(on_motion), this);
         g_signal_connect(widget, "button-press-event", G_CALLBACK(on_press), this);
         g_signal_connect(widget, "button-release-event", G_CALLBACK(on_release), this);
         g_signal_connect(widget, "leave-notify-event", G_CALLBACK(on_leave), this);
+        g_signal_connect(widget, "focus-in-event", G_CALLBACK(on_focus_in), this);
+        g_signal_connect(widget, "focus-out-event", G_CALLBACK(on_focus_out), this);
+        g_signal_connect(widget, "key-press-event", G_CALLBACK(on_key_press), this);
         g_signal_connect(widget, "query-tooltip", G_CALLBACK(tooltip), this);
         return widget;
     }
@@ -76,7 +132,8 @@ public:
 
     void update(const FilterParams& prepared) {
         params = prepared;
-        upper_frequency = std::min(20000.0, double(params.sample_rate) * 0.49);
+        upper_frequency = std::max(40.0, std::min(20000.0, double(params.sample_rate) * 0.49));
+        focus_freq = std::clamp(focus_freq, 20.0, upper_frequency);
         lower_db = -12.0;
         upper_db = 3.0;
         for (size_t i = 0; i < points.size(); ++i) {
@@ -89,23 +146,31 @@ public:
         }
         lower_db = std::max(-60.0, lower_db);
         if (widget) {
-            char summary[256];
+            char summary[512];
             const auto dc = response_at(params, 0);
             std::snprintf(summary, sizeof(summary),
-                "Calculated steady-state response, %.1f kHz sample rate. Mono at DC: %.2f dB; side: %.2f dB. Solid line: mono, dashed line: side. %s",
-                params.sample_rate / 1000.0, dc.mono_db(), dc.side_db(), params.enabled ? "" : "Filter bypassed: flat response.");
+                "Calculated steady-state filter transfer response (not a live audio spectrum), %.1f kHz sample rate. "
+                "Mono sum at DC: %+.2f dB; side difference at DC: %+.2f dB; crossover %.0f Hz. "
+                "Solid line: mono (L + R), dashed line: side (L - R). Use Left/Right arrows when focused to inspect frequencies. %s",
+                double(params.sample_rate) / 1000.0, dc.mono_db(), dc.side_db(),
+                std::clamp(double(params.freq_hz), 0.0, 99999.0),
+                params.enabled ? "" : "Filter bypassed: flat transfer response.");
             atk_object_set_description(gtk_widget_get_accessible(widget), summary);
             gtk_widget_queue_draw(widget);
         }
     }
 
 private:
-    static void text(GtkWidget* w, cairo_t* cr, const char* value, double x, double y, double align = 0) {
+    static void text(GtkWidget* w, cairo_t* cr, const char* value, double x, double y,
+                     double align = 0, double scale = 0.86, PangoWeight weight = PANGO_WEIGHT_NORMAL) {
         PangoLayout* layout = gtk_widget_create_pango_layout(w, value);
         PangoAttrList* attrs = pango_attr_list_new();
-        pango_attr_list_insert(attrs, pango_attr_scale_new(0.88));
+        pango_attr_list_insert(attrs, pango_attr_scale_new(scale));
+        if (weight != PANGO_WEIGHT_NORMAL) {
+            pango_attr_list_insert(attrs, pango_attr_weight_new(weight));
+        }
         pango_layout_set_attributes(layout, attrs);
-        int width, height;
+        int width = 0, height = 0;
         pango_layout_get_pixel_size(layout, &width, &height);
         cairo_move_to(cr, x - width * align, y - height / 2.0);
         pango_cairo_show_layout(cr, layout);
@@ -117,246 +182,338 @@ private:
         auto& graph = *static_cast<ResponseGraph*>(data);
         const double width = gtk_widget_get_allocated_width(w);
         const double height = gtk_widget_get_allocated_height(w);
-        constexpr double left = 54, right = 20, top = 28, bottom = 27;
-        const double plot_width = width - left - right, plot_height = height - top - bottom;
-        if (plot_width <= 0 || plot_height <= 0) return FALSE;
+        constexpr double left = LEFT_PAD, right = RIGHT_PAD, top = TOP_PAD, bottom = BOTTOM_PAD;
+        const double plot_width = width - left - right;
+        const double plot_height = height - top - bottom;
+        if (plot_width <= 8 || plot_height <= 8) return FALSE;
+
         GtkStyleContext* style = gtk_widget_get_style_context(w);
-        GdkRGBA fg, accent, background;
+        GdkRGBA fg{};
         gtk_style_context_get_color(style, GTK_STATE_FLAG_NORMAL, &fg);
-        if (!gtk_style_context_lookup_color(style, "theme_selected_bg_color", &accent)) accent = fg;
-        double bg_lum = 0.1;
-        const auto luminance = [](const GdkRGBA& c) {
-            const auto linear = [](double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); };
-            return 0.2126 * linear(c.red) + 0.7152 * linear(c.green) + 0.0722 * linear(c.blue);
+
+        GdkRGBA base_fallback{1.0 - fg.red, 1.0 - fg.green, 1.0 - fg.blue, 1.0};
+        GdkRGBA background = detail::lookup_theme_color(
+            style, "theme_base_color",
+            detail::lookup_theme_color(style, "theme_bg_color", base_fallback));
+
+        GdkRGBA accent = detail::lookup_theme_color(style, "theme_selected_bg_color", fg);
+        accent = detail::ensure_contrast(accent, background, fg, 3.2);
+
+        // Theme-derived comparison curve color (uses GTK semantic warning/success
+        // tokens when present, falling back to a theme-derived rotated blend).
+        GdkRGBA ghost_seed{
+            std::clamp(0.35 * fg.red + 0.65 * (1.0 - accent.red), 0.0, 1.0),
+            std::clamp(0.55 * fg.green + 0.45 * accent.blue, 0.0, 1.0),
+            std::clamp(0.45 * fg.blue + 0.55 * accent.green, 0.0, 1.0),
+            1.0
         };
-        // Selection backgrounds can be too dark to use as a thin line on dark
-        // themes. Move toward the theme foreground until contrast reaches 3:1.
-        if (gtk_style_context_lookup_color(style, "theme_base_color", &background)) {
-            bg_lum = luminance(background);
-            for (int i = 0; i < 12; ++i) {
-                const double a = luminance(accent);
-                if ((std::max(a, bg_lum) + 0.05) / (std::min(a, bg_lum) + 0.05) >= 3.0) break;
-                accent.red += 0.15 * (fg.red - accent.red);
-                accent.green += 0.15 * (fg.green - accent.green);
-                accent.blue += 0.15 * (fg.blue - accent.blue);
-            }
-        } else {
-            background = {bg_lum, bg_lum, bg_lum, 1.0};
-        }
-        // Theme-adaptive preview curve color for >=4.5:1 contrast on both light and dark surfaces.
-        const GdkRGBA ghost_col = (bg_lum >= 0.35)
-            ? GdkRGBA{0.0, 0.45, 0.62, 1.0}
-            : GdkRGBA{0.0, 0.85, 1.0, 1.0};
-        const auto x = [&](double f) { return left + std::log(f / 20.0) / std::log(graph.upper_frequency / 20.0) * plot_width; };
-        const auto y = [&](double db) { return top + (graph.upper_db - db) / (graph.upper_db - graph.lower_db) * plot_height; };
-        const auto ink = [&](const GdkRGBA& c, double alpha) { cairo_set_source_rgba(cr, c.red, c.green, c.blue, alpha); };
-        // Legend uses both line patterns and text, including in high-contrast themes.
+        GdkRGBA ghost_col = detail::lookup_theme_color(
+            style, "warning_color",
+            detail::lookup_theme_color(style, "success_color", ghost_seed));
+        ghost_col = detail::ensure_contrast(ghost_col, background, fg, 3.6);
+
+        const GdkRGBA border_col = detail::lookup_theme_color(style, "borders", fg);
+
+        const auto x_of = [&](double f) {
+            const double clamped = std::clamp(f, 20.0, graph.upper_frequency);
+            return left + std::log(clamped / 20.0) / std::log(graph.upper_frequency / 20.0) * plot_width;
+        };
+        const auto y_of = [&](double db) {
+            return top + (graph.upper_db - db) / (graph.upper_db - graph.lower_db) * plot_height;
+        };
+        const auto ink = [&](const GdkRGBA& c, double alpha) {
+            cairo_set_source_rgba(cr, c.red, c.green, c.blue, alpha);
+        };
+
+        // 1. Top legend (encodes series with BOTH line style and text label).
+        const bool compact_legend = plot_width < 390;
         for (int series = 0; series < 2; ++series) {
-            const double lx = left + series * 146;
-            ink(series == 0 ? accent : fg, graph.has_ghost ? 0.40 : 1.0);
-            const double dash[] = {5, 4};
+            const double lx = left + series * (compact_legend ? 124.0 : 156.0);
+            ink(series == 0 ? accent : fg, graph.has_ghost ? 0.44 : 1.0);
+            const double dash[] = {5.0, 4.0};
             cairo_set_dash(cr, dash, series ? 2 : 0, 0);
-            cairo_set_line_width(cr, 2);
-            cairo_move_to(cr, lx, 10); cairo_line_to(cr, lx + 22, 10); cairo_stroke(cr);
+            cairo_set_line_width(cr, series == 0 ? 2.4 : 1.8);
+            cairo_move_to(cr, lx, 11.0);
+            cairo_line_to(cr, lx + 22.0, 11.0);
+            cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
-            ink(fg, graph.has_ghost ? 0.45 : 0.85);
-            text(w, cr, series ? "Side · L − R" : (graph.has_ghost ? "Active Mono" : "Mono · L + R"), lx + 30, 10);
+            ink(fg, graph.has_ghost ? 0.52 : 0.88);
+            const char* lbl = series
+                ? (compact_legend ? "Side (L−R)" : "Side diff · L − R")
+                : (graph.has_ghost ? "Active Mono" : (compact_legend ? "Mono (L+R)" : "Mono sum · L + R"));
+            text(w, cr, lbl, lx + 28.0, 11.0, 0.0, 0.85, series == 0 ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_NORMAL);
         }
-        if (graph.has_ghost && plot_width >= 340) {
-            const double lx = left + 280;
+        if (graph.has_ghost && plot_width >= 330) {
+            const double lx = left + (compact_legend ? 248.0 : 312.0);
             ink(ghost_col, 1.0);
-            const double gdash[] = {4, 3};
+            const double gdash[] = {4.0, 3.0};
             cairo_set_dash(cr, gdash, 2, 0);
             cairo_set_line_width(cr, 2.2);
-            cairo_move_to(cr, lx, 10); cairo_line_to(cr, lx + 22, 10); cairo_stroke(cr);
+            cairo_move_to(cr, lx, 11.0);
+            cairo_line_to(cr, lx + 20.0, 11.0);
+            cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
-            ink(ghost_col, 0.95);
-            text(w, cr, graph.ghost_label.c_str(), lx + 30, 10);
+            ink(ghost_col, 0.96);
+            text(w, cr, graph.ghost_label.c_str(), lx + 26.0, 11.0, 0.0, 0.85, PANGO_WEIGHT_SEMIBOLD);
         }
-        const double db_step = graph.lower_db < -24 ? 12 : 6;
-        for (double db = std::floor(graph.upper_db / db_step) * db_step; db >= graph.lower_db; db -= db_step) {
-            ink(fg, db == 0 ? 0.28 : 0.10);
-            cairo_set_line_width(cr, 1);
-            cairo_move_to(cr, left, y(db)); cairo_line_to(cr, width - right, y(db)); cairo_stroke(cr);
-            char label[32]; std::snprintf(label, sizeof(label), "%.0f dB", db);
-            ink(fg, 0.72); text(w, cr, label, left - 9, y(db), 1);
+
+        // 2. Recessed plot well + visible keyboard focus frame.
+        ink(fg, 0.025);
+        rounded_rect(cr, left, top, plot_width, plot_height, 7.0);
+        cairo_fill(cr);
+
+        // 3. Horizontal dB gridlines and 0 dB unity reference.
+        const double span_db = graph.upper_db - graph.lower_db;
+        const double db_step = span_db <= 16.0 ? 3.0 : (span_db <= 32.0 ? 6.0 : 12.0);
+        for (double db = std::floor(graph.upper_db / db_step) * db_step; db >= graph.lower_db - 0.01; db -= db_step) {
+            const double gy = y_of(db);
+            if (gy < top - 0.5 || gy > top + plot_height + 0.5) continue;
+            const bool is_unity = std::abs(db) < 0.01;
+            ink(fg, is_unity ? 0.30 : 0.09);
+            cairo_set_line_width(cr, is_unity ? 1.25 : 1.0);
+            cairo_move_to(cr, left, gy);
+            cairo_line_to(cr, width - right, gy);
+            cairo_stroke(cr);
+
+            char label[32];
+            if (is_unity) std::snprintf(label, sizeof(label), "0 dB");
+            else if (db > 0.0) std::snprintf(label, sizeof(label), "+%.0f dB", db);
+            else std::snprintf(label, sizeof(label), "%.0f dB", db);
+            ink(fg, is_unity ? 0.90 : 0.70);
+            text(w, cr, label, left - 8.0, gy, 1.0, 0.82, is_unity ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_NORMAL);
         }
+
+        // 4. Logarithmic frequency gridlines and Hz / kHz axis labels.
         const double frequencies[] = {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000};
-        double last_label = -100;
+        double last_label_right = -100.0;
         for (double f : frequencies) {
             if (f > graph.upper_frequency + 0.01) continue;
-            const double fx = x(f);
-            ink(fg, 0.08);
-            cairo_move_to(cr, fx, top); cairo_line_to(cr, fx, height - bottom); cairo_stroke(cr);
-            if (fx - last_label < 44) continue;
+            const double fx = x_of(f);
+            const bool is_decade = (f == 100.0 || f == 1000.0 || f == 10000.0);
+            ink(fg, is_decade ? 0.14 : 0.075);
+            cairo_set_line_width(cr, 1.0);
+            cairo_move_to(cr, fx, top);
+            cairo_line_to(cr, fx, height - bottom);
+            cairo_stroke(cr);
+
+            if (fx - last_label_right < 42.0) continue;
             char label[24];
-            if (f >= 1000) std::snprintf(label, sizeof(label), "%.0fk", f / 1000);
+            if (f == 20.0 && plot_width >= 420.0) std::snprintf(label, sizeof(label), "20 Hz");
+            else if (f == 1000.0 && plot_width >= 460.0) std::snprintf(label, sizeof(label), "1 kHz");
+            else if (f >= 1000.0) std::snprintf(label, sizeof(label), "%.0fk", f / 1000.0);
             else std::snprintf(label, sizeof(label), "%.0f", f);
-            ink(fg, 0.72); text(w, cr, label, fx, height - 10, 0.5);
-            last_label = fx;
+            ink(fg, is_decade ? 0.82 : 0.68);
+            text(w, cr, label, fx, height - 11.0, 0.5, 0.82);
+            last_label_right = fx;
         }
+
+        // 5. Clipped transfer-response curves & crossover marker inside plot well.
         cairo_save(cr);
-        cairo_rectangle(cr, left, top, plot_width, plot_height); cairo_clip(cr);
-        // Subtle shaded blend zone between Mono and Side highlights low-frequency crossfeed separation.
+        rounded_rect(cr, left, top, plot_width, plot_height, 7.0);
+        cairo_clip(cr);
+
+        // Shaded low-frequency crossfeed blend envelope between Mono and Side.
         if (graph.params.enabled) {
             cairo_new_path(cr);
             for (size_t i = 0; i < graph.points.size(); ++i) {
-                const double px = x(graph.points[i].frequency);
-                const double py = y(graph.points[i].mono);
+                const double px = x_of(graph.points[i].frequency);
+                const double py = y_of(graph.points[i].mono);
                 if (i == 0) cairo_move_to(cr, px, py);
                 else cairo_line_to(cr, px, py);
             }
             for (size_t i = graph.points.size(); i > 0; --i) {
                 const auto& pt = graph.points[i - 1];
-                cairo_line_to(cr, x(pt.frequency), y(pt.side));
+                cairo_line_to(cr, x_of(pt.frequency), y_of(pt.side));
             }
             cairo_close_path(cr);
-            ink(accent, graph.has_ghost ? 0.04 : 0.11);
+            ink(accent, graph.has_ghost ? 0.04 : 0.12);
             cairo_fill(cr);
         }
-        // Draw active curves first (dimmed when hovering preview)
-        const double active_mono_alpha = graph.has_ghost ? 0.35 : 1.0;
-        const double active_side_alpha = graph.has_ghost ? 0.22 : 0.72;
+
+        // Active Side (dashed) then Mono (solid) curves.
+        const double active_mono_alpha = graph.has_ghost ? 0.36 : 1.0;
+        const double active_side_alpha = graph.has_ghost ? 0.24 : 0.78;
         for (int series : {1, 0}) {
             ink(series == 0 ? accent : fg, series == 0 ? active_mono_alpha : active_side_alpha);
-            cairo_set_line_width(cr, series == 0 ? 2.5 : 1.8);
-            const double dash[] = {5, 4};
+            cairo_set_line_width(cr, series == 0 ? 2.5 : 1.85);
+            const double dash[] = {5.0, 4.0};
             cairo_set_dash(cr, dash, series ? 2 : 0, 0);
             bool first = true;
             for (const auto& p : graph.points) {
-                if (first) cairo_move_to(cr, x(p.frequency), y(series ? p.side : p.mono));
-                else cairo_line_to(cr, x(p.frequency), y(series ? p.side : p.mono));
+                const double px = x_of(p.frequency);
+                const double py = y_of(series ? p.side : p.mono);
+                if (first) cairo_move_to(cr, px, py);
+                else cairo_line_to(cr, px, py);
                 first = false;
             }
             cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
         }
-        // Draw theme-contrasting preview/ghost curves on top.
+
+        // Comparison / preview ghost curves.
         if (graph.has_ghost) {
             ink(ghost_col, 0.96);
-            cairo_set_line_width(cr, 2.4);
-            const double ghost_dash_mono[] = {5, 3};
+            cairo_set_line_width(cr, 2.35);
+            const double ghost_dash_mono[] = {5.0, 3.0};
             cairo_set_dash(cr, ghost_dash_mono, 2, 0);
             bool first = true;
             for (const auto& p : graph.ghost_points) {
-                if (first) cairo_move_to(cr, x(p.frequency), y(p.mono));
-                else cairo_line_to(cr, x(p.frequency), y(p.mono));
+                if (first) cairo_move_to(cr, x_of(p.frequency), y_of(p.mono));
+                else cairo_line_to(cr, x_of(p.frequency), y_of(p.mono));
                 first = false;
             }
             cairo_stroke(cr);
 
-            ink(ghost_col, 0.58);
-            cairo_set_line_width(cr, 1.6);
-            const double ghost_dash_side[] = {3, 3};
+            ink(ghost_col, 0.60);
+            cairo_set_line_width(cr, 1.65);
+            const double ghost_dash_side[] = {3.0, 3.0};
             cairo_set_dash(cr, ghost_dash_side, 2, 0);
             first = true;
             for (const auto& p : graph.ghost_points) {
-                if (first) cairo_move_to(cr, x(p.frequency), y(p.side));
-                else cairo_line_to(cr, x(p.frequency), y(p.side));
+                if (first) cairo_move_to(cr, x_of(p.frequency), y_of(p.side));
+                else cairo_line_to(cr, x_of(p.frequency), y_of(p.side));
                 first = false;
             }
             cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
         }
-        // Crossover handle edits the same adjustment as the native slider.
-        const double cutoff_x = x(graph.params.freq_hz);
+
+        // Draggable crossover marker connected to freq_adj.
+        const double cutoff_x = x_of(graph.params.freq_hz);
         const bool marker_hot = graph.hovering_crossover || graph.dragging_crossover;
-        ink(accent, marker_hot ? 0.85 : 0.38);
-        cairo_set_line_width(cr, marker_hot ? 1.5 : 1.0);
+        ink(accent, marker_hot ? 0.85 : 0.42);
+        cairo_set_line_width(cr, marker_hot ? 1.6 : 1.1);
         cairo_set_dash(cr, nullptr, 0, 0);
-        cairo_move_to(cr, cutoff_x, top); cairo_line_to(cr, cutoff_x, height - bottom);
+        cairo_move_to(cr, cutoff_x, top);
+        cairo_line_to(cr, cutoff_x, height - bottom);
         cairo_stroke(cr);
+
+        const double handle_y = top + 10.0;
         if (marker_hot) {
             ink(accent, 0.24);
-            cairo_arc(cr, cutoff_x, top + 8, graph.dragging_crossover ? 11 : 10, 0, 6.2831853);
+            cairo_arc(cr, cutoff_x, handle_y, graph.dragging_crossover ? 11.0 : 9.5, 0, 6.2831853);
             cairo_fill(cr);
         }
         ink(accent, 1.0);
-        cairo_arc(cr, cutoff_x, top + 8, graph.dragging_crossover ? 6.5 : (graph.hovering_crossover ? 6 : 5), 0, 6.2831853);
+        cairo_arc(cr, cutoff_x, handle_y, graph.dragging_crossover ? 6.5 : (marker_hot ? 5.8 : 4.8), 0, 6.2831853);
         cairo_fill_preserve(cr);
-        ink(background, 0.90);
+        ink(background, 0.92);
         cairo_set_line_width(cr, 1.5);
         cairo_stroke(cr);
-        if (marker_hot) {
-            char fpill[24];
-            std::snprintf(fpill, sizeof(fpill), "%.0f Hz", graph.params.freq_hz);
+
+        // Subtle crossover frequency tag (always readable, highlighted on hover/drag).
+        {
+            char fpill[32];
+            std::snprintf(fpill, sizeof(fpill), "fc %.0f Hz", graph.params.freq_hz);
             PangoLayout* fl = gtk_widget_create_pango_layout(w, fpill);
             PangoAttrList* fa = pango_attr_list_new();
-            pango_attr_list_insert(fa, pango_attr_scale_new(0.82));
-            pango_attr_list_insert(fa, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+            pango_attr_list_insert(fa, pango_attr_scale_new(0.78));
+            pango_attr_list_insert(fa, pango_attr_weight_new(marker_hot ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_SEMIBOLD));
             pango_layout_set_attributes(fl, fa);
             int tw = 0, th = 0;
             pango_layout_get_pixel_size(fl, &tw, &th);
-            const bool flip_left = (cutoff_x + tw + 22 > width - right);
-            const double px = flip_left ? cutoff_x - tw - 18 : cutoff_x + 12;
-            const double py = top + 2;
-            ink(background, 0.90);
-            rounded_rect(cr, px - 5, py, tw + 10, th + 4, 6);
+            const bool flip_left = (cutoff_x + tw + 22.0 > width - right);
+            const double px = flip_left ? cutoff_x - tw - 14.0 : cutoff_x + 10.0;
+            const double py = top + 3.0;
+            ink(background, marker_hot ? 0.92 : 0.78);
+            rounded_rect(cr, px - 5.0, py, tw + 10.0, th + 4.0, 5.0);
             cairo_fill_preserve(cr);
-            ink(accent, 0.55);
+            ink(accent, marker_hot ? 0.65 : 0.28);
             cairo_set_line_width(cr, 1.0);
             cairo_stroke(cr);
-            ink(fg, 0.95);
-            cairo_move_to(cr, px, py + 2);
+            ink(fg, marker_hot ? 0.96 : 0.78);
+            cairo_move_to(cr, px, py + 2.0);
             pango_cairo_show_layout(cr, fl);
             pango_attr_list_unref(fa);
             g_object_unref(fl);
         }
-        // Interactive hover crosshair & intersection markers
-        if (graph.is_hovering && graph.hover_x >= left && graph.hover_x <= width - right) {
-            const double hf = 20.0 * std::pow(graph.upper_frequency / 20.0,
-                std::clamp((graph.hover_x - left) / plot_width, 0.0, 1.0));
-            const auto hr = response_at(graph.params, hf);
 
-            // Vertical cursor line
-            ink(accent, 0.45);
+        // Interactive cursor crosshair & intersection markers (pointer hover OR keyboard focus).
+        const bool pointer_active = graph.is_hovering && graph.hover_x >= left && graph.hover_x <= width - right;
+        const bool cursor_active = pointer_active || graph.has_focus;
+        double cursor_freq = graph.focus_freq;
+        double cursor_x = x_of(cursor_freq);
+        if (pointer_active) {
+            cursor_x = graph.hover_x;
+            cursor_freq = 20.0 * std::pow(graph.upper_frequency / 20.0,
+                std::clamp((graph.hover_x - left) / plot_width, 0.0, 1.0));
+        }
+
+        if (cursor_active) {
+            const auto hr = response_at(graph.params, cursor_freq);
+
+            ink(accent, 0.50);
             cairo_set_line_width(cr, 1.2);
-            const double hair_dash[] = {2, 2};
+            const double hair_dash[] = {2.5, 2.5};
             cairo_set_dash(cr, hair_dash, 2, 0);
-            cairo_move_to(cr, graph.hover_x, top);
-            cairo_line_to(cr, graph.hover_x, height - bottom);
+            cairo_move_to(cr, cursor_x, top);
+            cairo_line_to(cr, cursor_x, height - bottom);
             cairo_stroke(cr);
             cairo_set_dash(cr, nullptr, 0, 0);
 
-            // Curve intersection dots
             ink(accent, 1.0);
-            cairo_arc(cr, graph.hover_x, y(hr.mono_db()), 4.0, 0, 6.2831853);
-            cairo_fill(cr);
+            cairo_arc(cr, cursor_x, y_of(hr.mono_db()), 4.2, 0, 6.2831853);
+            cairo_fill_preserve(cr);
+            ink(background, 0.90);
+            cairo_set_line_width(cr, 1.2);
+            cairo_stroke(cr);
 
             ink(fg, 0.95);
-            cairo_arc(cr, graph.hover_x, y(hr.side_db()), 3.5, 0, 6.2831853);
-            cairo_fill(cr);
+            cairo_arc(cr, cursor_x, y_of(hr.side_db()), 3.6, 0, 6.2831853);
+            cairo_fill_preserve(cr);
+            ink(background, 0.90);
+            cairo_set_line_width(cr, 1.2);
+            cairo_stroke(cr);
         }
         cairo_restore(cr);
 
-        // Floating HUD pill when hovering
-        if (graph.is_hovering && graph.hover_x >= left && graph.hover_x <= width - right) {
-            const double hf = 20.0 * std::pow(graph.upper_frequency / 20.0,
-                std::clamp((graph.hover_x - left) / plot_width, 0.0, 1.0));
-            const auto hr = response_at(graph.params, hf);
+        // Plot border (draws crisp accent focus ring when keyboard-focused).
+        if (graph.has_focus || gtk_widget_has_focus(w)) {
+            ink(accent, 0.85);
+            cairo_set_line_width(cr, 1.8);
+        } else {
+            ink(border_col, detail::contrast_ratio(border_col, background) >= 1.3 ? 0.45 : 0.14);
+            cairo_set_line_width(cr, 1.0);
+        }
+        rounded_rect(cr, left, top, plot_width, plot_height, 7.0);
+        cairo_stroke(cr);
+
+        // Floating HUD readout pill (auto-positions to avoid legend collision on narrow widths).
+        if (cursor_active) {
+            const auto hr = response_at(graph.params, cursor_freq);
             char badge[128];
             if (graph.params.enabled) {
-                std::snprintf(badge, sizeof(badge), "%.0f Hz · M %+.1f dB · S %+.1f dB · Δθ %+.0f°",
-                    hf, hr.mono_db(), hr.side_db(), hr.phase_deg());
+                if (plot_width < 430.0) {
+                    std::snprintf(badge, sizeof(badge), "%.0f Hz · M %+.1f · S %+.1f dB",
+                                  cursor_freq, hr.mono_db(), hr.side_db());
+                } else {
+                    std::snprintf(badge, sizeof(badge), "%.0f Hz · M %+.1f dB · S %+.1f dB · Δθ %+.0f°",
+                                  cursor_freq, hr.mono_db(), hr.side_db(), hr.phase_deg());
+                }
             } else {
-                std::snprintf(badge, sizeof(badge), "%.0f Hz · Bypassed", hf);
+                std::snprintf(badge, sizeof(badge), "%.0f Hz · Bypassed (%+.1f dB)",
+                              cursor_freq, hr.mono_db());
             }
             PangoLayout* bl = gtk_widget_create_pango_layout(w, badge);
             PangoAttrList* ba = pango_attr_list_new();
-            pango_attr_list_insert(ba, pango_attr_scale_new(0.84));
+            pango_attr_list_insert(ba, pango_attr_scale_new(0.82));
+            pango_attr_list_insert(ba, pango_attr_family_new("monospace"));
             pango_layout_set_attributes(bl, ba);
             int bw = 0, bh = 0;
             pango_layout_get_pixel_size(bl, &bw, &bh);
-            const double bx = width - right - bw - 8;
-            const double by = 10.0 - bh / 2.0 - 2.0;
-            ink(background, 0.90);
-            rounded_rect(cr, bx, by, bw + 14, bh + 4, 8);
+            const bool place_inside_bottom = (plot_width < 430.0);
+            const double bx = width - right - bw - (place_inside_bottom ? 20.0 : 14.0);
+            const double by = place_inside_bottom
+                ? (top + plot_height - bh - 10.0)
+                : (11.0 - bh / 2.0 - 2.0);
+            ink(background, 0.92);
+            rounded_rect(cr, bx, by, bw + 14.0, bh + 4.0, 7.0);
             cairo_fill_preserve(cr);
-            ink(fg, 0.16);
+            ink(accent, 0.40);
             cairo_set_line_width(cr, 1.0);
             cairo_stroke(cr);
-            ink(fg, 0.92);
-            cairo_move_to(cr, bx + 7, by + 2);
+            ink(fg, 0.94);
+            cairo_move_to(cr, bx + 7.0, by + 2.0);
             pango_cairo_show_layout(cr, bl);
             pango_attr_list_unref(ba);
             g_object_unref(bl);
@@ -385,15 +542,24 @@ private:
         if (cursor) g_object_unref(cursor);
     }
 
+    void emit_focus_readout() {
+        if (hover_callback) {
+            const auto r = response_at(params, focus_freq);
+            const double d = group_delay_us(params, focus_freq);
+            hover_callback(focus_freq, r.mono_db(), r.side_db(), r.phase_deg(), d);
+        }
+    }
+
 public:
     static gboolean on_press(GtkWidget* w, GdkEventButton* event, gpointer data) {
         auto& graph = *static_cast<ResponseGraph*>(data);
-        const double plot_width = gtk_widget_get_allocated_width(w) - 74.0;
+        const double plot_width = gtk_widget_get_allocated_width(w) - (LEFT_PAD + RIGHT_PAD);
         if (event->button != 1 || plot_width <= 0 || !graph.crossover_callback) return FALSE;
-        const double cutoff_x = 54.0 + std::log(graph.params.freq_hz / 20.0) /
+        const double cutoff_x = LEFT_PAD + std::log(graph.params.freq_hz / 20.0) /
             std::log(graph.upper_frequency / 20.0) * plot_width;
-        if (std::abs(event->x - cutoff_x) > 14 || event->y < 28 ||
-            event->y > gtk_widget_get_allocated_height(w) - 27) return FALSE;
+        if (std::abs(event->x - cutoff_x) > 14.0 || event->y < 24.0 ||
+            event->y > gtk_widget_get_allocated_height(w) - BOTTOM_PAD) return FALSE;
+        gtk_widget_grab_focus(w);
         graph.dragging_crossover = true;
         gtk_widget_queue_draw(w);
         return TRUE;
@@ -412,14 +578,13 @@ public:
         graph.is_hovering = true;
         graph.hover_x = event->x;
         graph.hover_y = event->y;
-        constexpr double left = 54, right = 20, top = 28, bottom = 27;
         const double width = gtk_widget_get_allocated_width(w);
         const double height = gtk_widget_get_allocated_height(w);
-        const double plot_width = width - left - right;
-        const bool in_plot = plot_width > 0 && event->x >= left && event->x <= width - right &&
-                             event->y >= top && event->y <= height - bottom;
+        const double plot_width = width - LEFT_PAD - RIGHT_PAD;
+        const bool in_plot = plot_width > 0 && event->x >= LEFT_PAD && event->x <= width - RIGHT_PAD &&
+                             event->y >= 24.0 && event->y <= height - BOTTOM_PAD;
         const double cutoff_x = plot_width > 0
-            ? left + std::log(graph.params.freq_hz / 20.0) / std::log(graph.upper_frequency / 20.0) * plot_width
+            ? LEFT_PAD + std::log(graph.params.freq_hz / 20.0) / std::log(graph.upper_frequency / 20.0) * plot_width
             : -100.0;
         graph.hovering_crossover = in_plot && std::abs(event->x - cutoff_x) <= 14.0;
         if (graph.dragging_crossover || graph.hovering_crossover) {
@@ -431,12 +596,15 @@ public:
         }
         if (graph.dragging_crossover && plot_width > 0 && graph.crossover_callback) {
             const double frequency = 20.0 * std::pow(graph.upper_frequency / 20.0,
-                std::clamp((event->x - left) / plot_width, 0.0, 1.0));
-            graph.crossover_callback(std::clamp(frequency, double(MIN_FREQ_HZ), double(MAX_FREQ_HZ)));
+                std::clamp((event->x - LEFT_PAD) / plot_width, 0.0, 1.0));
+            const double clamped = std::clamp(frequency, double(MIN_FREQ_HZ), double(MAX_FREQ_HZ));
+            graph.focus_freq = std::clamp(clamped, 20.0, graph.upper_frequency);
+            graph.crossover_callback(clamped);
         }
-        if (graph.hover_callback && plot_width > 0 && event->x >= left && event->x <= width - right) {
+        if (graph.hover_callback && plot_width > 0 && event->x >= LEFT_PAD && event->x <= width - RIGHT_PAD) {
             const double f = 20.0 * std::pow(graph.upper_frequency / 20.0,
-                std::clamp((event->x - left) / plot_width, 0.0, 1.0));
+                std::clamp((event->x - LEFT_PAD) / plot_width, 0.0, 1.0));
+            graph.focus_freq = f;
             const auto r = response_at(graph.params, f);
             const double d = group_delay_us(graph.params, f);
             graph.hover_callback(f, r.mono_db(), r.side_db(), r.phase_deg(), d);
@@ -452,28 +620,95 @@ public:
         graph.hover_x = -1.0;
         graph.hover_y = -1.0;
         graph.set_cursor_name(w, nullptr);
-        if (graph.hover_leave_callback) {
+        if (graph.has_focus) {
+            graph.emit_focus_readout();
+        } else if (graph.hover_leave_callback) {
             graph.hover_leave_callback();
         }
         gtk_widget_queue_draw(w);
         return FALSE;
     }
 
+    static gboolean on_focus_in(GtkWidget* w, GdkEventFocus*, gpointer data) {
+        auto& graph = *static_cast<ResponseGraph*>(data);
+        graph.has_focus = true;
+        graph.focus_freq = std::clamp(double(graph.params.freq_hz), 20.0, graph.upper_frequency);
+        if (!graph.is_hovering) {
+            graph.emit_focus_readout();
+        }
+        gtk_widget_queue_draw(w);
+        return FALSE;
+    }
+
+    static gboolean on_focus_out(GtkWidget* w, GdkEventFocus*, gpointer data) {
+        auto& graph = *static_cast<ResponseGraph*>(data);
+        graph.has_focus = false;
+        graph.dragging_crossover = false;
+        if (!graph.is_hovering && graph.hover_leave_callback) {
+            graph.hover_leave_callback();
+        }
+        gtk_widget_queue_draw(w);
+        return FALSE;
+    }
+
+    static gboolean on_key_press(GtkWidget* w, GdkEventKey* event, gpointer data) {
+        auto& graph = *static_cast<ResponseGraph*>(data);
+        const guint mods = event->state & gtk_accelerator_get_default_mod_mask();
+        const bool shift = (mods & GDK_SHIFT_MASK) != 0;
+        const bool ctrl = (mods & GDK_CONTROL_MASK) != 0;
+
+        if (shift && graph.crossover_callback &&
+            (event->keyval == GDK_KEY_Left || event->keyval == GDK_KEY_Right)) {
+            const double delta = (ctrl ? 50.0 : 10.0) * (event->keyval == GDK_KEY_Right ? 1.0 : -1.0);
+            const double next = std::clamp(double(graph.params.freq_hz) + delta,
+                                           double(MIN_FREQ_HZ), double(MAX_FREQ_HZ));
+            graph.focus_freq = std::clamp(next, 20.0, graph.upper_frequency);
+            graph.crossover_callback(next);
+            graph.emit_focus_readout();
+            gtk_widget_queue_draw(w);
+            return TRUE;
+        }
+
+        double next_freq = graph.focus_freq;
+        if (event->keyval == GDK_KEY_Left) {
+            next_freq *= std::pow(2.0, ctrl ? -1.0 / 3.0 : -1.0 / 12.0);
+        } else if (event->keyval == GDK_KEY_Right) {
+            next_freq *= std::pow(2.0, ctrl ? 1.0 / 3.0 : 1.0 / 12.0);
+        } else if (event->keyval == GDK_KEY_Home) {
+            next_freq = 20.0;
+        } else if (event->keyval == GDK_KEY_End) {
+            next_freq = graph.upper_frequency;
+        } else {
+            return FALSE;
+        }
+
+        graph.focus_freq = std::clamp(next_freq, 20.0, graph.upper_frequency);
+        graph.emit_focus_readout();
+        gtk_widget_queue_draw(w);
+        return TRUE;
+    }
+
     static gboolean tooltip(GtkWidget* w, gint x, gint, gboolean keyboard, GtkTooltip* tip, gpointer data) {
         auto& graph = *static_cast<ResponseGraph*>(data);
-        const double width = gtk_widget_get_allocated_width(w) - 74.0;
+        const double width = gtk_widget_get_allocated_width(w) - (LEFT_PAD + RIGHT_PAD);
         if (keyboard || width <= 0) {
-            gtk_tooltip_set_text(tip, "Calculated filter response. Solid: mono (L + R). Dashed: side (L − R). Hover over a frequency for exact values. Drag the crossover marker to adjust its frequency, or use the Crossover slider.");
+            gtk_tooltip_set_text(tip,
+                "Calculated steady-state filter frequency response (not live audio). "
+                "Solid: mono sum (L + R). Dashed: side difference (L − R). "
+                "Hover or focus and use Left/Right arrows to inspect values; Shift+Left/Right or drag fc to adjust crossover.");
         } else {
-            const double f = 20.0 * std::pow(graph.upper_frequency / 20.0, std::clamp((x - 54.0) / width, 0.0, 1.0));
+            const double f = 20.0 * std::pow(graph.upper_frequency / 20.0,
+                                             std::clamp((x - LEFT_PAD) / width, 0.0, 1.0));
             const auto r = response_at(graph.params, f);
             const double d = group_delay_us(graph.params, f);
-            char label[256];
+            char label[280];
             if (graph.params.enabled) {
-                std::snprintf(label, sizeof(label), "%.0f Hz\nMono: %+.2f dB\nSide: %+.2f dB\nPhase Δθ: %+.1f°\nGroup delay: %.0f µs",
-                              f, r.mono_db(), r.side_db(), r.phase_deg(), d);
+                std::snprintf(label, sizeof(label),
+                    "%.0f Hz (steady-state filter)\nMono sum: %+.2f dB\nSide diff: %+.2f dB\nPhase Δθ: %+.1f°\nGroup delay: %.0f µs",
+                    f, r.mono_db(), r.side_db(), r.phase_deg(), d);
             } else {
-                std::snprintf(label, sizeof(label), "%.0f Hz\nFilter bypassed (%+.2f dB)", f, r.mono_db());
+                std::snprintf(label, sizeof(label),
+                    "%.0f Hz\nFilter bypassed (%+.2f dB flat)", f, r.mono_db());
             }
             gtk_tooltip_set_text(tip, label);
         }
@@ -482,8 +717,8 @@ public:
 };
 
 // Sample-peak meter with real ballistics: two channel bars, dB ticks at
-// -6/-12/-18, peak-hold markers decaying at 24 dB/s (~2.5 s across the
-// 60 dB window), and numeric dBFS labels. GTK-thread only.
+// -6/-12/-18/-24/-36/-60, peak-hold markers decaying at 24 dB/s (~2.5 s across
+// the 60 dB window), and numeric dBFS labels. GTK-thread only.
 class StereoMeter {
 public:
     struct Channel {
@@ -521,9 +756,15 @@ public:
         if (widget) gtk_widget_queue_draw(widget);
     }
 
+    void reset() {
+        left = Channel{};
+        right = Channel{};
+        if (widget) gtk_widget_queue_draw(widget);
+    }
+
     GtkWidget* create(const char* name) {
         widget = gtk_drawing_area_new();
-        gtk_widget_set_size_request(widget, 220, 62);
+        gtk_widget_set_size_request(widget, 210, 62);
         gtk_widget_set_hexpand(widget, TRUE);
         atk_object_set_name(gtk_widget_get_accessible(widget), name);
         atk_object_set_role(gtk_widget_get_accessible(widget), ATK_ROLE_LEVEL_BAR);
@@ -546,12 +787,19 @@ private:
     static gboolean draw(GtkWidget* w, cairo_t* cr, gpointer data) {
         auto& meter = *static_cast<StereoMeter*>(data);
         GtkStyleContext* style = gtk_widget_get_style_context(w);
-        GdkRGBA fg, accent;
+        GdkRGBA fg{};
         gtk_style_context_get_color(style, GTK_STATE_FLAG_NORMAL, &fg);
-        if (!gtk_style_context_lookup_color(style, "theme_selected_bg_color", &accent)) accent = fg;
-        const double width = gtk_widget_get_allocated_width(w);
+        GdkRGBA bg_fallback{1.0 - fg.red, 1.0 - fg.green, 1.0 - fg.blue, 1.0};
+        GdkRGBA bg = detail::lookup_theme_color(style, "theme_base_color", bg_fallback);
+        GdkRGBA accent = detail::ensure_contrast(
+            detail::lookup_theme_color(style, "theme_selected_bg_color", fg), bg, fg, 2.8);
+        GdkRGBA warn_col = detail::ensure_contrast(
+            detail::lookup_theme_color(style, "warning_color", accent), bg, fg, 2.8);
+        GdkRGBA err_col = detail::ensure_contrast(
+            detail::lookup_theme_color(style, "error_color", warn_col), bg, fg, 2.8);
 
-        const double left_pad = 20.0, right_pad = 56.0, top = 6.0;
+        const double width = gtk_widget_get_allocated_width(w);
+        const double left_pad = 20.0, right_pad = 58.0, top = 6.0;
         const double bar_w = width - left_pad - right_pad;
         const double bar_h = 9.0;
         const double gap = 7.0;
@@ -582,20 +830,18 @@ private:
             g_object_unref(layout);
         };
 
-        // Smooth calibrated linear gradient across full meter span (-60..0 dB).
+        // Theme-derived calibrated gradient across full meter span (-60..0 dB).
         cairo_pattern_t* bar_grad = cairo_pattern_create_linear(left_pad, 0, left_pad + bar_w, 0);
         cairo_pattern_add_color_stop_rgba(bar_grad, 0.0, accent.red, accent.green, accent.blue, 0.92);
         cairo_pattern_add_color_stop_rgba(bar_grad, 0.88, accent.red, accent.green, accent.blue, 0.95);
-        cairo_pattern_add_color_stop_rgba(bar_grad, 0.94, 0.92, 0.62, 0.12, 0.95);
-        cairo_pattern_add_color_stop_rgba(bar_grad, 0.99, 0.90, 0.22, 0.22, 0.98);
-        cairo_pattern_add_color_stop_rgba(bar_grad, 1.0, 0.90, 0.22, 0.22, 1.0);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 0.94, warn_col.red, warn_col.green, warn_col.blue, 0.96);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 0.99, err_col.red, err_col.green, err_col.blue, 0.98);
+        cairo_pattern_add_color_stop_rgba(bar_grad, 1.0, err_col.red, err_col.green, err_col.blue, 1.0);
 
         for (const auto& row : rows) {
-            // 1. Channel label ("L" / "R")
-            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.80);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.82);
             draw_text(row.label, 2.0, row.y + bar_h * 0.5, 0.86, PANGO_WEIGHT_BOLD, false, 0.0);
 
-            // 2. Trough (Background slot)
             cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.10);
             rounded_rect(cr, left_pad, row.y, bar_w, bar_h, 3.0);
             cairo_fill(cr);
@@ -605,7 +851,6 @@ private:
             rounded_rect(cr, left_pad, row.y, bar_w, bar_h, 3.0);
             cairo_stroke(cr);
 
-            // 3. Calibrated gradient level bar
             if (row.ch->peak_db > FLOOR_DB) {
                 const double fill_w = std::max(4.0, x_of(row.ch->peak_db) - left_pad);
                 cairo_save(cr);
@@ -617,7 +862,6 @@ private:
                 cairo_restore(cr);
             }
 
-            // 4. Theme-contrast peak hold tick
             if (row.ch->hold_db > FLOOR_DB) {
                 const double hx = std::clamp(x_of(row.ch->hold_db), left_pad, left_pad + bar_w);
                 cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.92);
@@ -627,19 +871,17 @@ private:
                 cairo_stroke(cr);
             }
 
-            // 5. Numeric readout on the right
             char num[24];
             if (row.ch->peak_db <= -58.0f) {
                 std::snprintf(num, sizeof(num), "-- dB");
             } else {
                 std::snprintf(num, sizeof(num), "%+.1f dB", row.ch->peak_db);
             }
-            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.80);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.82);
             draw_text(num, left_pad + bar_w + 6.0, row.y + bar_h * 0.5, 0.80, PANGO_WEIGHT_BOLD, true, 0.0);
         }
         cairo_pattern_destroy(bar_grad);
 
-        // Scale ticks and dB markings along the bottom
         const double scale_y = top + 2.0 * bar_h + gap + 4.0;
         cairo_set_line_width(cr, 1.0);
         for (float db : {-60.0f, -36.0f, -24.0f, -18.0f, -12.0f, -6.0f, 0.0f}) {
@@ -651,7 +893,7 @@ private:
 
             char lbl[12];
             std::snprintf(lbl, sizeof(lbl), "%.0f", db);
-            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.62);
+            cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.64);
             draw_text(lbl, tx, scale_y + 10.0, 0.72, PANGO_WEIGHT_NORMAL, false, 0.5);
         }
 

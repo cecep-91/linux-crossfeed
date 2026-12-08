@@ -12,6 +12,44 @@ REPO="cecep-91/linux-crossfeed"
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 DEFAULT_BIN="$HOME/.local/bin/crossfeed"
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd || echo "")"
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# Mode parsing (validate flags early before network calls)
+CHECK_ONLY=0
+JSON_OUTPUT=0
+FORCE_UPDATE=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --check) CHECK_ONLY=1 ;;
+        --json) JSON_OUTPUT=1 ;;
+        --force|-f) FORCE_UPDATE=1 ;;
+        --help|-h)
+            echo "Usage: $0 [--check] [--json] [--force]"
+            echo "  --check   Check for updates without installing (exit 0=up-to-date, 10=update available)"
+            echo "  --json    Output results as JSON (with --check: report only; alone: a final upgrade result)"
+            echo "  --force   Force reinstall or rebuild even if versions match"
+            exit 0
+            ;;
+        *)
+            echo "error: Unknown option '$arg'" >&2
+            echo "Usage: $0 [--check] [--json] [--force]" >&2
+            exit 2
+            ;;
+    esac
+done
+
 # Detect executable location or fallback
 if command -v crossfeed >/dev/null 2>&1; then
     INSTALLED_BIN="$(command -v crossfeed)"
@@ -24,21 +62,25 @@ fi
 # Detect current version
 CURRENT_VERSION="unknown"
 if [ -n "$INSTALLED_BIN" ]; then
-    # e.g. "pipewire-crossfeed 2.2.0 (standalone)" -> "2.2.0"
-    CURRENT_VERSION=$("$INSTALLED_BIN" --version 2>/dev/null | awk '{print $2}' || echo "unknown")
+    # e.g. "pipewire-crossfeed 2.8.0 (standalone)" -> "2.8.0"
+    CURRENT_VERSION="$("$INSTALLED_BIN" --version 2>/dev/null | awk 'NR==1 {print $2}' || true)"
+    if [ -z "$CURRENT_VERSION" ]; then
+        CURRENT_VERSION="unknown"
+    fi
 fi
 # Repo fallback: the version string is generated from the Makefile (the only
 # source; src/version.hpp carries a matching default and --version prints it).
-if [ "$CURRENT_VERSION" = "unknown" ] && [ -f "$(dirname "$0")/../Makefile" ]; then
-    CURRENT_VERSION=$(grep -m1 '^VERSION' "$(dirname "$0")/../Makefile" | sed -E 's/^VERSION[[:space:]]*[:?]+=[[:space:]]*([0-9.]+).*/\1/' || echo "unknown")
+if [ "$CURRENT_VERSION" = "unknown" ] && [ -n "$ROOT_DIR" ] && [ -f "$ROOT_DIR/Makefile" ]; then
+    CURRENT_VERSION="$(sed -nE 's/^VERSION[[:space:]]*[:?]+=[[:space:]]*([0-9.]+).*/\1/p' "$ROOT_DIR/Makefile" | head -n 1 || true)"
+    if [ -z "$CURRENT_VERSION" ]; then
+        CURRENT_VERSION="unknown"
+    fi
 fi
 
-# Detect if running inside a Git repository
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || echo "")"
+# Detect if running inside a Git repository (directory or worktree .git file)
 IS_GIT_REPO=0
-if [ -n "$ROOT_DIR" ] && [ -d "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
-    if (cd "$ROOT_DIR" && git rev-parse --is-inside-work-tree >/dev/null 2>&1); then
+if [ -n "$ROOT_DIR" ] && [ -e "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         IS_GIT_REPO=1
     fi
 fi
@@ -47,18 +89,30 @@ fi
 fetch_latest_release() {
     local response=""
     if command -v curl >/dev/null 2>&1; then
-        response=$(curl --connect-timeout 5 --max-time 15 -fsSL -H "Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)
+        response="$(curl --connect-timeout 5 --max-time 15 -fsSL -H "Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)"
     elif command -v wget >/dev/null 2>&1; then
-        response=$(wget --timeout=15 --tries=1 -qO- --header="Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)
+        response="$(wget --timeout=15 --tries=1 -qO- --header="Accept: application/vnd.github.v3+json" "$API_URL" 2>/dev/null || true)"
+    else
+        return 1
     fi
 
     if [ -z "$response" ]; then
         return 1
     fi
 
-    LATEST_TAG=$(echo "$response" | grep -m1 '"tag_name":' | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/')
+    # Extract the first occurrence of tag_name and html_url (safe on both
+    # multi-line and single-line minified GitHub API JSON).
+    LATEST_TAG="$(printf '%s\n' "$response" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     LATEST_VERSION="${LATEST_TAG#v}"
-    RELEASE_URL=$(echo "$response" | grep -m1 '"html_url":' | sed -E 's/.*"html_url":[[:space:]]*"([^"]+)".*/\1/')
+    RELEASE_URL="$(printf '%s\n' "$response" | grep -oE '"html_url"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+
+    if [ -z "$LATEST_TAG" ] || [ -z "$LATEST_VERSION" ]; then
+        return 1
+    fi
+    if [[ ! "$LATEST_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || [[ ! "$LATEST_VERSION" =~ ^[0-9]+(\.[0-9A-Za-z._-]+)*$ ]]; then
+        return 1
+    fi
+    return 0
 }
 
 # Version comparison: return 0 if $1 is strictly newer than $2
@@ -86,15 +140,18 @@ verify_tarball_sha256() {
     fi
     if command -v curl >/dev/null 2>&1; then
         curl --connect-timeout 5 --max-time 15 -fsSL "$sums_url" -o "$sums_file" || return 1
-    else
+    elif command -v wget >/dev/null 2>&1; then
         wget --timeout=15 --tries=1 -q "$sums_url" -O "$sums_file" || return 1
+    else
+        echo "error: Neither curl nor wget found." >&2
+        return 1
     fi
-    expected=$(awk -v name="$tarball_name" '$2 == name {print $1}' "$sums_file")
+    expected="$(awk -v name="$tarball_name" '{f=$2; sub(/^\*/, "", f); if (f == name) {print tolower($1); exit}}' "$sums_file")"
     if [ -z "$expected" ]; then
         echo "error: $tarball_name is not listed in the release SHA256SUMS." >&2
         return 1
     fi
-    actual=$(sha256sum "$tarball_path" | awk '{print $1}')
+    actual="$(sha256sum "$tarball_path" | awk '{print tolower($1)}')"
     if [ "$actual" != "$expected" ]; then
         echo "error: SHA256 mismatch for $tarball_name" >&2
         echo "  expected: $expected" >&2
@@ -105,26 +162,6 @@ verify_tarball_sha256() {
     return 0
 }
 
-# Mode parsing
-CHECK_ONLY=0
-JSON_OUTPUT=0
-FORCE_UPDATE=0
-
-for arg in "$@"; do
-    case "$arg" in
-        --check) CHECK_ONLY=1 ;;
-        --json) JSON_OUTPUT=1 ;;
-        --force|-f) FORCE_UPDATE=1 ;;
-        --help|-h)
-            echo "Usage: $0 [--check] [--json] [--force]"
-            echo "  --check   Check for updates without installing (exit 0=up-to-date, 10=update available)"
-            echo "  --json    Output results as JSON (with --check: report only; alone: a final upgrade result)"
-            echo "  --force   Force reinstall or rebuild even if versions match"
-            exit 0
-            ;;
-    esac
-done
-
 LATEST_TAG=""
 LATEST_VERSION=""
 RELEASE_URL=""
@@ -132,7 +169,7 @@ GIT_COMMITS_BEHIND=0
 
 if ! fetch_latest_release; then
     if [ "$JSON_OUTPUT" = "1" ]; then
-        echo "{\"error\":\"Failed to fetch latest release from GitHub API\",\"current\":\"$CURRENT_VERSION\"}"
+        echo "{\"error\":\"Failed to fetch latest release from GitHub API\",\"current\":\"$(json_escape "$CURRENT_VERSION")\"}"
     else
         echo "warning: Could not reach GitHub API to check for updates (offline or rate limited)." >&2
     fi
@@ -148,18 +185,21 @@ fi
 
 # Check git commits behind if inside git repo
 if [ "$IS_GIT_REPO" = "1" ]; then
-    PREV_DIR="$PWD"
-    cd "$ROOT_DIR"
-    git fetch origin >/dev/null 2>&1 || true
-    CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "development")
+    git -C "$ROOT_DIR" fetch origin >/dev/null 2>&1 || true
+    CURRENT_BRANCH="$(git -C "$ROOT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "development")"
+    if [ -z "$CURRENT_BRANCH" ] || [ "$CURRENT_BRANCH" = "HEAD" ]; then
+        CURRENT_BRANCH="development"
+    fi
     REMOTE_REF="origin/$CURRENT_BRANCH"
-    if git rev-parse --verify "$REMOTE_REF" >/dev/null 2>&1; then
-        GIT_COMMITS_BEHIND=$(git rev-list --count "HEAD..$REMOTE_REF" 2>/dev/null || echo 0)
+    if git -C "$ROOT_DIR" rev-parse --verify "$REMOTE_REF" >/dev/null 2>&1; then
+        GIT_COMMITS_BEHIND="$(git -C "$ROOT_DIR" rev-list --count "HEAD..$REMOTE_REF" 2>/dev/null || echo 0)"
+        if [[ ! "$GIT_COMMITS_BEHIND" =~ ^[0-9]+$ ]]; then
+            GIT_COMMITS_BEHIND=0
+        fi
         if [ "$GIT_COMMITS_BEHIND" -gt 0 ]; then
             HAS_UPDATE=1
         fi
     fi
-    cd "$PREV_DIR"
 fi
 
 # Handle --json --check output. A plain `--json` upgrade keeps going: this
@@ -167,13 +207,13 @@ fi
 # `crossfeed upgrade --json` still performs the actual installation.
 if [ "$JSON_OUTPUT" = "1" ] && [ "$CHECK_ONLY" = "1" ]; then
     echo "{"
-    echo "  \"current\": \"$CURRENT_VERSION\","
-    echo "  \"latest\": \"$LATEST_VERSION\","
-    echo "  \"tag\": \"$LATEST_TAG\","
+    echo "  \"current\": \"$(json_escape "$CURRENT_VERSION")\","
+    echo "  \"latest\": \"$(json_escape "$LATEST_VERSION")\","
+    echo "  \"tag\": \"$(json_escape "$LATEST_TAG")\","
     echo "  \"has_update\": $([ "$HAS_UPDATE" = "1" ] && echo "true" || echo "false"),"
     echo "  \"is_git\": $([ "$IS_GIT_REPO" = "1" ] && echo "true" || echo "false"),"
     echo "  \"git_commits_behind\": $GIT_COMMITS_BEHIND,"
-    echo "  \"release_url\": \"$RELEASE_URL\""
+    echo "  \"release_url\": \"$(json_escape "$RELEASE_URL")\""
     echo "}"
     if [ "$HAS_UPDATE" = "1" ]; then
         exit 10
@@ -219,7 +259,7 @@ echo "Target version:  $LATEST_VERSION ($LATEST_TAG)"
 
 if [ "$HAS_UPDATE" = "0" ] && [ "$FORCE_UPDATE" = "0" ]; then
     if [ "$JSON_OUTPUT" = "1" ]; then
-        echo "{\"upgraded\":false,\"version\":\"$CURRENT_VERSION\",\"reason\":\"up-to-date\"}"
+        echo "{\"upgraded\":false,\"version\":\"$(json_escape "$CURRENT_VERSION")\",\"reason\":\"up-to-date\"}"
     fi
     echo "Crossfeed is already up to date (version $CURRENT_VERSION)."
     echo "Use --force to reinstall or rebuild anyway."
@@ -235,13 +275,22 @@ stop_running_engine() {
         WAS_RUNNING=1
         echo "==> Crossfeed engine is currently running (stopping cleanly for upgrade)..."
         "$INSTALLED_BIN" stop >/dev/null 2>&1 || true
-        pkill -f "crossfeed (run|start)" 2>/dev/null || true
-        sleep 0.3
+        local attempt
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if ! "$INSTALLED_BIN" status >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.2
+            if [ "$attempt" -eq 10 ]; then
+                pkill -u "$(id -u)" -x crossfeed 2>/dev/null || true
+                sleep 0.2
+            fi
+        done
     fi
 }
 
 cleanup_on_exit() {
-    if [ -n "$TMP_DIR" ]; then
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
     if [ "$WAS_RUNNING" = "1" ] && [ "$ENGINE_RESTARTED" = "0" ]; then
@@ -258,10 +307,13 @@ trap 'cleanup_on_exit' EXIT
 
 if [ "$IS_GIT_REPO" = "1" ]; then
     echo "==> Updating from local Git repository ($ROOT_DIR)..."
-    cd "$ROOT_DIR"
-    CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "development")
+    cd -- "$ROOT_DIR"
+    CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "development")"
+    if [ -z "$CURRENT_BRANCH" ] || [ "$CURRENT_BRANCH" = "HEAD" ]; then
+        CURRENT_BRANCH="development"
+    fi
     echo "==> Pulling latest changes from branch '$CURRENT_BRANCH'..."
-    git pull origin "$CURRENT_BRANCH"
+    git pull --ff-only origin "$CURRENT_BRANCH"
 
     echo "==> Rebuilding crossfeed binary..."
     make clean
@@ -286,13 +338,16 @@ else
     TARBALL_NAME="pipewire-crossfeed-${LATEST_VERSION}-linux-${TAR_ARCH}.tar.gz"
     DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${LATEST_TAG}/${TARBALL_NAME}"
 
-    TMP_DIR=$(mktemp -d -t crossfeed-upgrade-XXXXXX)
+    TMP_DIR="$(mktemp -d -t crossfeed-upgrade-XXXXXX)"
 
     echo "==> Downloading $TARBALL_NAME..."
     if command -v curl >/dev/null 2>&1; then
         curl --connect-timeout 5 --max-time 120 -fSL "$DOWNLOAD_URL" -o "$TMP_DIR/$TARBALL_NAME"
-    else
+    elif command -v wget >/dev/null 2>&1; then
         wget --timeout=120 --tries=1 -q "$DOWNLOAD_URL" -O "$TMP_DIR/$TARBALL_NAME"
+    else
+        echo "error: Neither curl nor wget found." >&2
+        exit 1
     fi
 
     # Verify the tarball against the release's published SHA256SUMS, fetched
@@ -310,7 +365,7 @@ else
     echo "==> Extracting release archive..."
     tar -xzf "$TMP_DIR/$TARBALL_NAME" -C "$TMP_DIR"
 
-    PKG_DIR=$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+    PKG_DIR="$(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
     if [ -z "$PKG_DIR" ] || [ ! -f "$PKG_DIR/install.sh" ]; then
         echo "error: Malformed release package." >&2
         exit 1
@@ -318,7 +373,7 @@ else
 
     stop_running_engine
     echo "==> Running installer..."
-    (cd "$PKG_DIR" && bash install.sh)
+    (cd -- "$PKG_DIR" && bash install.sh)
 fi
 
 # Restart engine if it was running
@@ -336,13 +391,16 @@ fi
 
 NEW_VERSION="unknown"
 if [ -x "$DEFAULT_BIN" ]; then
-    NEW_VERSION=$("$DEFAULT_BIN" --version 2>/dev/null | awk '{print $2}' || echo "unknown")
-elif [ -n "$INSTALLED_BIN" ]; then
-    NEW_VERSION=$("$INSTALLED_BIN" --version 2>/dev/null | awk '{print $2}' || echo "unknown")
+    NEW_VERSION="$("$DEFAULT_BIN" --version 2>/dev/null | awk 'NR==1 {print $2}' || true)"
+elif [ -n "$INSTALLED_BIN" ] && [ -x "$INSTALLED_BIN" ]; then
+    NEW_VERSION="$("$INSTALLED_BIN" --version 2>/dev/null | awk 'NR==1 {print $2}' || true)"
+fi
+if [ -z "$NEW_VERSION" ]; then
+    NEW_VERSION="unknown"
 fi
 
 if [ "$JSON_OUTPUT" = "1" ]; then
-    echo "{\"upgraded\":true,\"version\":\"$NEW_VERSION\"}"
+    echo "{\"upgraded\":true,\"version\":\"$(json_escape "$NEW_VERSION")\"}"
 fi
 echo "=================================================="
 echo "Upgrade complete! Crossfeed is now at version $NEW_VERSION."

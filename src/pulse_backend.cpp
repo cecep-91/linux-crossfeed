@@ -13,6 +13,11 @@ static inline void run_sys_cmd(const std::string& cmd) {
     (void)res;
 }
 
+static bool is_crossfeed_sink_name(const std::string& name) {
+    return name == "crossfeed" || name == "crossfeed_sink" ||
+           name == "Crossfeed" || name == "crossfeed-dsp";
+}
+
 PulseBackend::PulseBackend() = default;
 
 PulseBackend::~PulseBackend() {
@@ -32,7 +37,12 @@ struct ContextQuery {
 
 static void server_info_cb(pa_context* /*c*/, const pa_server_info* i, void* userdata) {
     auto* q = static_cast<ContextQuery*>(userdata);
-    if (i && i->default_sink_name) {
+    if (!i) {
+        q->error = true;
+        q->done = true;
+        return;
+    }
+    if (i->default_sink_name) {
         q->default_sink = i->default_sink_name;
     }
     q->server_info_done = true;
@@ -43,6 +53,11 @@ static void server_info_cb(pa_context* /*c*/, const pa_server_info* i, void* use
 
 static void sink_list_cb(pa_context* /*c*/, const pa_sink_info* i, int eol, void* userdata) {
     auto* q = static_cast<ContextQuery*>(userdata);
+    if (eol < 0) {
+        q->error = true;
+        q->done = true;
+        return;
+    }
     if (eol > 0) {
         q->sink_list_done = true;
         if (q->server_info_done) {
@@ -63,8 +78,12 @@ static void context_state_cb(pa_context* c, void* userdata) {
     pa_context_state_t state = pa_context_get_state(c);
     switch (state) {
         case PA_CONTEXT_READY:
-            pa_context_get_server_info(c, server_info_cb, userdata);
-            pa_context_get_sink_info_list(c, sink_list_cb, userdata);
+            if (pa_operation* op = pa_context_get_server_info(c, server_info_cb, userdata)) {
+                pa_operation_unref(op);
+            }
+            if (pa_operation* op = pa_context_get_sink_info_list(c, sink_list_cb, userdata)) {
+                pa_operation_unref(op);
+            }
             break;
         case PA_CONTEXT_FAILED:
             q->error = true;
@@ -99,7 +118,12 @@ bool PulseBackend::query_sinks(std::string& default_sink, std::vector<SinkDevice
 
     auto start = std::chrono::steady_clock::now();
     while (!q.done && !q.error) {
-        pa_mainloop_iterate(q.ml, 1, nullptr);
+        if (pa_mainloop_prepare(q.ml, 50000) < 0 ||
+            pa_mainloop_poll(q.ml) < 0 ||
+            pa_mainloop_dispatch(q.ml) < 0) {
+            q.error = true;
+            break;
+        }
         if (std::chrono::steady_clock::now() - start > std::chrono::seconds(2)) {
             break; // timeout
         }
@@ -121,16 +145,24 @@ bool PulseBackend::query_sinks(std::string& default_sink, std::vector<SinkDevice
 
 std::vector<SinkDevice> PulseBackend::list_sinks() {
     std::string def;
-    std::vector<SinkDevice> sinks;
-    query_sinks(def, sinks);
-    return sinks;
+    std::vector<SinkDevice> all_sinks;
+    query_sinks(def, all_sinks);
+    std::vector<SinkDevice> physical;
+    for (auto& s : all_sinks) {
+        if (is_crossfeed_sink_name(s.name)) continue;
+        if (!active_target_.empty()) {
+            s.is_default = (s.name == active_target_);
+        }
+        physical.push_back(std::move(s));
+    }
+    return physical;
 }
 
 // Index of the crossfeed virtual sink, or empty when it is not listed. Used so
 // only the streams this instance actually captured are ever moved — never
 // streams playing on unrelated devices.
 static std::string crossfeed_sink_index() {
-    FILE* fp = popen("pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'", "r");
+    FILE* fp = popen("pactl list short sinks 2>/dev/null | awk '$2 == \"crossfeed\" {print $1; exit}'", "r");
     if (!fp) return {};
     char buf[64] = {0};
     const bool read_ok = fgets(buf, sizeof(buf), fp) != nullptr;
@@ -145,7 +177,7 @@ static std::string crossfeed_sink_index() {
 
 bool PulseBackend::load_null_sink() {
     // 1. Check if module-null-sink for crossfeed is already loaded
-    FILE* fp = popen("pactl list short modules 2>/dev/null | grep module-null-sink | grep 'sink_name=crossfeed' | awk '{print $1}'", "r");
+    FILE* fp = popen("pactl list short modules 2>/dev/null | awk '/module-null-sink/ && /(^|[[:space:]])sink_name=crossfeed([[:space:]]|$)/ {print $1; exit}'", "r");
     if (fp) {
         char buf[64] = {0};
         if (fgets(buf, sizeof(buf), fp)) {
@@ -186,7 +218,7 @@ bool PulseBackend::load_null_sink() {
         return true;
     }
     std::string init_move_cmd =
-        "ee_idx=$(pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'); "
+        "ee_idx=$(pactl list short sinks 2>/dev/null | awk '$2 == \"easyeffects_sink\" {print $1; exit}'); "
         "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
         "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" != \"" + cf_idx + "\" ] && [ \"$s_idx\" != \"$ee_idx\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; "
         "done";
@@ -209,19 +241,16 @@ static bool is_valid_sink_name(const std::string& name) {
 
 void PulseBackend::unload_null_sink() {
     if (null_sink_module_index_ == PA_INVALID_INDEX) return;
-    auto is_self = [](const std::string& name) {
-        return name == "crossfeed" || name == "crossfeed_sink" || name == "Crossfeed";
-    };
 
     std::string restore_sink = original_default_sink_;
-    if (restore_sink.empty() || is_self(restore_sink)) {
+    if (restore_sink.empty() || is_crossfeed_sink_name(restore_sink)) {
         restore_sink = active_target_;
     }
     if (!restore_sink.empty() && !is_valid_sink_name(restore_sink)) {
         std::cerr << "[crossfeed] Refusing to restore malformed sink name.\n";
         restore_sink.clear();
     }
-    if (!restore_sink.empty() && !is_self(restore_sink)) {
+    if (!restore_sink.empty() && !is_crossfeed_sink_name(restore_sink)) {
         // Restore only the streams this instance moved onto crossfeed; other
         // devices' playback must not be hijacked on teardown.
         const std::string cf_idx = crossfeed_sink_index();
@@ -246,12 +275,8 @@ void PulseBackend::unload_null_sink() {
 }
 
 std::string PulseBackend::resolve_target_sink(const std::string& requested, const std::string& default_sink, const std::vector<SinkDevice>& sinks) {
-    auto is_self = [](const std::string& name) {
-        return name == "crossfeed" || name == "crossfeed_sink" || name == "Crossfeed";
-    };
-
     // If explicit target requested and not self, check if it exists
-    if (!requested.empty() && requested != "auto" && !is_self(requested)) {
+    if (!requested.empty() && requested != "auto" && !is_crossfeed_sink_name(requested)) {
         for (const auto& s : sinks) {
             if (s.name == requested) {
                 return requested;
@@ -261,7 +286,7 @@ std::string PulseBackend::resolve_target_sink(const std::string& requested, cons
     }
 
     // If default sink is valid and NOT self, use default sink!
-    if (!default_sink.empty() && !is_self(default_sink)) {
+    if (!default_sink.empty() && !is_crossfeed_sink_name(default_sink)) {
         return default_sink;
     }
 
@@ -269,7 +294,7 @@ std::string PulseBackend::resolve_target_sink(const std::string& requested, cons
     // Select the best non-crossfeed physical sink from the system
     std::string fallback;
     for (const auto& s : sinks) {
-        if (!is_self(s.name)) {
+        if (!is_crossfeed_sink_name(s.name)) {
             if (fallback.empty()) fallback = s.name;
             std::string lower = s.name + " " + s.description;
             for (char& c : lower) c = std::tolower(static_cast<unsigned char>(c));
@@ -294,8 +319,15 @@ std::string PulseBackend::resolve_target_sink(const std::string& requested, cons
 }
 
 bool PulseBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32_t sample_rate, uint32_t buffer_frames) {
+    cleanup();
+    stop_requested_.store(false, std::memory_order_release);
+    if (!dsp || buffer_frames == 0 || buffer_frames > 65536 ||
+        !CrossfeedDSP::valid_sample_rate(static_cast<float>(sample_rate))) {
+        return false;
+    }
+
     dsp_ = dsp;
-    requested_target_ = target_sink;
+    requested_target_ = target_sink.empty() ? "auto" : target_sink;
     sample_rate_ = sample_rate;
     buffer_frames_ = buffer_frames;
 
@@ -314,7 +346,7 @@ bool PulseBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint3
     }
 
     original_default_sink_ = default_sink;
-    if (original_default_sink_ == "crossfeed" || original_default_sink_ == "Crossfeed" || original_default_sink_.empty()) {
+    if (is_crossfeed_sink_name(original_default_sink_) || original_default_sink_.empty()) {
         original_default_sink_ = active_target_;
     }
 
@@ -326,13 +358,22 @@ bool PulseBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint3
         return false;
     }
 
-    dsp_->set_params(static_cast<float>(sample_rate_), dsp_->get_level_db(), dsp_->get_freq_hz(), dsp_->is_enabled());
+    const auto req = dsp_->get_requested_params();
+    if (!dsp_->set_all_params(static_cast<float>(sample_rate_), req.level_db, req.freq_hz,
+                              req.delay_us, req.enabled, req.limiter)) {
+        cleanup();
+        return false;
+    }
     return true;
 }
 
 bool PulseBackend::run() {
     if (!dsp_ || active_target_.empty()) {
         return false;
+    }
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        cleanup();
+        return true;
     }
 
     pa_sample_spec ss;
@@ -365,6 +406,7 @@ bool PulseBackend::run() {
     if (!rec_stream_) {
         std::cerr << "[crossfeed] Failed to create record stream from " << monitor_source
                   << ": " << pa_strerror(error) << std::endl;
+        cleanup();
         return false;
     }
 
@@ -383,24 +425,25 @@ bool PulseBackend::run() {
     if (!play_stream_) {
         std::cerr << "[crossfeed] Failed to create playback stream to " << active_target_
                   << ": " << pa_strerror(error) << std::endl;
-        pa_simple_free(rec_stream_);
-        rec_stream_ = nullptr;
+        cleanup();
         return false;
     }
 
-    running_.store(true);
+    running_.store(true, std::memory_order_release);
     std::cout << "[crossfeed] Engine started. Processing audio ("
               << sample_rate_ << " Hz, " << buffer_frames_ << " frames/buffer)..." << std::endl;
 
     std::vector<float> in_buf(buffer_frames_ * 2);
     std::vector<float> out_buf(buffer_frames_ * 2);
     const size_t bytes = buffer_frames_ * sizeof(float) * 2;
+    bool fatal_error = false;
 
     int blocks = 0;
-    while (!stop_requested_.load()) {
+    while (!stop_requested_.load(std::memory_order_acquire)) {
         if (pa_simple_read(rec_stream_, in_buf.data(), bytes, &error) < 0) {
-            if (!stop_requested_.load()) {
+            if (!stop_requested_.load(std::memory_order_acquire)) {
                 std::cerr << "[crossfeed] Record error: " << pa_strerror(error) << std::endl;
+                fatal_error = true;
             }
             break;
         }
@@ -408,8 +451,9 @@ bool PulseBackend::run() {
         dsp_->process_interleaved(in_buf.data(), out_buf.data(), buffer_frames_);
 
         if (pa_simple_write(play_stream_, out_buf.data(), bytes, &error) < 0) {
-            if (!stop_requested_.load()) {
+            if (!stop_requested_.load(std::memory_order_acquire)) {
                 std::cerr << "[crossfeed] Playback error: " << pa_strerror(error) << std::endl;
+                fatal_error = true;
             }
             break;
         }
@@ -431,13 +475,13 @@ bool PulseBackend::run() {
     }
     reported_latency_us_.store(0, std::memory_order_relaxed);
 
-    running_.store(false);
+    running_.store(false, std::memory_order_release);
     cleanup();
-    return true;
+    return !fatal_error || stop_requested_.load(std::memory_order_acquire);
 }
 
 void PulseBackend::stop() {
-    stop_requested_.store(true);
+    stop_requested_.store(true, std::memory_order_release);
 }
 
 void PulseBackend::cleanup() {

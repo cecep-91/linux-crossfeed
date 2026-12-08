@@ -2,14 +2,22 @@
 # scripts/package.sh — Builds .xbps, .deb, and .rpm packages for crossfeed
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
 # The Makefile is the single version source; the literal is only a fallback
 # when packaging outside a checkout.
-VERSION="${VERSION:-$(sed -nE 's/^VERSION[[:space:]]*[:?]+=[[:space:]]*([0-9.]+).*/\1/p' Makefile 2>/dev/null | head -n 1)}"
-VERSION="${VERSION:-2.8.0}"
+if [ -z "${VERSION:-}" ] && [ -f "$ROOT_DIR/Makefile" ]; then
+    VERSION="$(sed -nE 's/^VERSION[[:space:]]*[:?]+=[[:space:]]*([0-9.]+).*/\1/p' "$ROOT_DIR/Makefile" | head -n 1 || true)"
+fi
+VERSION="${VERSION:-3.0.0}"
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    echo "error: Invalid package VERSION '$VERSION'." >&2
+    exit 1
+fi
+
 PKG_RELEASE="1"
 PKG_NAME="crossfeed"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 BIN="$ROOT_DIR/bin/crossfeed"
 
@@ -32,11 +40,23 @@ case "$ARCH" in
         ;;
 esac
 
+cleanup_staging() {
+    rm -rf "$ROOT_DIR/build/pkg-xbps" "$ROOT_DIR/build/pkg-deb" "$ROOT_DIR/build/pkg-rpm"
+}
+trap 'cleanup_staging' EXIT
+
 ensure_bin() {
     if [ ! -f "$BIN" ]; then
         echo "==> Building binary $BIN first..."
         make -C "$ROOT_DIR"
     fi
+    local asset
+    for asset in "$BIN" "$ROOT_DIR/data/crossfeed.desktop" "$ROOT_DIR/data/crossfeed.svg" "$ROOT_DIR/LICENSE"; do
+        if [ ! -f "$asset" ]; then
+            echo "error: Required package asset not found: $asset" >&2
+            exit 1
+        fi
+    done
 }
 
 setup_destdir() {
@@ -68,19 +88,26 @@ build_xbps() {
 
     local pkgver="${PKG_NAME}-${VERSION}_${PKG_RELEASE}"
     local outfile="${pkgver}.${XBPS_ARCH}.xbps"
+    rm -f "$DIST_DIR/$outfile"
 
     echo "Running xbps-create..."
-    xbps-create -A "$XBPS_ARCH" \
-                -n "$pkgver" \
-                -s "Standalone headphone crossfeed audio processor" \
-                -S "High-performance crossfeed DSP with native GTK3 GUI, system tray, and universal sound server support." \
-                -l "MIT" \
-                -m "crossfeed maintainers" \
-                -H "https://github.com/cecep-91/linux-crossfeed" \
-                -D "libpipewire>=0.3.0 libpulseaudio>=15.0 alsa-lib>=1.2.0 gtk+3>=3.24.0 libayatana-appindicator>=0.5.0" \
-                "$build_dir"
+    (
+        cd -- "$DIST_DIR"
+        xbps-create -A "$XBPS_ARCH" \
+                    -n "$pkgver" \
+                    -s "Standalone headphone crossfeed audio processor" \
+                    -S "High-performance crossfeed DSP with native GTK3 GUI, system tray, and universal sound server support." \
+                    -l "MIT" \
+                    -m "crossfeed maintainers" \
+                    -H "https://github.com/cecep-91/linux-crossfeed" \
+                    -D "libpipewire>=0.3.0 libpulseaudio>=15.0 alsa-lib>=1.2.0 gtk+3>=3.24.0 libayatana-appindicator>=0.5.0" \
+                    "$build_dir"
+    )
 
-    mv "$outfile" "$DIST_DIR/"
+    if [ ! -f "$DIST_DIR/$outfile" ]; then
+        echo "error: xbps-create did not produce expected package $DIST_DIR/$outfile" >&2
+        return 1
+    fi
     echo "==> XBPS package created: $DIST_DIR/$outfile"
     rm -rf "$build_dir"
 }
@@ -99,6 +126,9 @@ build_deb() {
     mkdir -p "$build_dir/DEBIAN"
     mkdir -p "$DIST_DIR"
 
+    local installed_size
+    installed_size="$(du -sk "$build_dir/usr" | cut -f1)"
+
     cat > "$build_dir/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
 Version: ${VERSION}-${PKG_RELEASE}
@@ -106,7 +136,7 @@ Architecture: ${DEB_ARCH}
 Maintainer: pipewire-crossfeed <https://github.com/cecep-91/linux-crossfeed>
 Section: sound
 Priority: optional
-Installed-Size: $(du -sk "$build_dir/usr" | cut -f1)
+Installed-Size: ${installed_size}
 Depends: libc6, libpipewire-0.3-0 | libpipewire-0.3-0t64, libpulse0, libasound2 | libasound2t64, libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1
 Suggests: pipewire, pulseaudio
 Description: Standalone ultra-low-latency headphone crossfeed audio processor
@@ -132,10 +162,11 @@ build_rpm() {
     local build_dir="$ROOT_DIR/build/pkg-rpm"
     rm -rf "$build_dir"
     mkdir -p "$build_dir/BUILD" "$build_dir/RPMS" "$build_dir/SOURCES" "$build_dir/SPECS" "$build_dir/SRPMS" "$build_dir/rpmdb"
+    setup_destdir "$build_dir/stage"
     mkdir -p "$DIST_DIR"
 
     local date_str
-    date_str=$(date +"%a %b %d %Y")
+    date_str="$(LC_ALL=C date +"%a %b %d %Y")"
     local spec_file="$build_dir/SPECS/${PKG_NAME}.spec"
     cat > "$spec_file" <<EOF
 Name:           ${PKG_NAME}
@@ -152,15 +183,8 @@ High-performance crossfeed filter with native GTK3 GUI, system tray,
 and support for PipeWire, PulseAudio, and ALSA without configuration files.
 
 %install
-mkdir -p %{buildroot}/usr/bin
-mkdir -p %{buildroot}/usr/share/applications
-mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
-mkdir -p %{buildroot}/usr/share/licenses/crossfeed
-
-install -m 755 "${BIN}" %{buildroot}/usr/bin/crossfeed
-install -m 644 "${ROOT_DIR}/data/crossfeed.desktop" %{buildroot}/usr/share/applications/crossfeed.desktop
-install -m 644 "${ROOT_DIR}/data/crossfeed.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/crossfeed.svg
-install -m 644 "${ROOT_DIR}/LICENSE" %{buildroot}/usr/share/licenses/crossfeed/LICENSE
+mkdir -p "%{buildroot}"
+cp -a "%{_topdir}/stage/." "%{buildroot}/"
 
 %files
 /usr/bin/crossfeed
@@ -178,17 +202,45 @@ EOF
              --define "%__os_install_post %{nil}" \
              --define "_build_id_links none" \
              -bb "$spec_file"
-    find "$build_dir/RPMS" -name "*.rpm" -exec cp {} "$DIST_DIR/" \;
-    echo "==> RPM package created in $DIST_DIR:"
-    ls -la "$DIST_DIR"/*.rpm
+
+    local copied=0
+    local rpm_file
+    while IFS= read -r -d '' rpm_file; do
+        cp -f "$rpm_file" "$DIST_DIR/"
+        echo "==> RPM package created: $DIST_DIR/$(basename "$rpm_file")"
+        copied=1
+    done < <(find "$build_dir/RPMS" -type f -name "*.rpm" -print0)
+
+    if [ "$copied" -eq 0 ]; then
+        echo "error: rpmbuild did not produce any .rpm artifacts." >&2
+        return 1
+    fi
     rm -rf "$build_dir"
 }
 
 main() {
+    if [ "$#" -gt 1 ]; then
+        echo "Usage: $0 [xbps|deb|rpm|all]" >&2
+        exit 1
+    fi
+
+    local target="${1:-all}"
+    case "$target" in
+        -h|--help)
+            echo "Usage: $0 [xbps|deb|rpm|all]"
+            exit 0
+            ;;
+        xbps|deb|rpm|all|pkg)
+            ;;
+        *)
+            echo "Usage: $0 [xbps|deb|rpm|all]" >&2
+            exit 1
+            ;;
+    esac
+
     ensure_bin
     mkdir -p "$DIST_DIR"
 
-    local target="${1:-all}"
     case "$target" in
         xbps)
             build_xbps
@@ -207,10 +259,6 @@ main() {
             echo "All packages generated successfully in $DIST_DIR:"
             ls -la "$DIST_DIR"
             echo "========================================"
-            ;;
-        *)
-            echo "Usage: $0 [xbps|deb|rpm|all]" >&2
-            exit 1
             ;;
     esac
 }

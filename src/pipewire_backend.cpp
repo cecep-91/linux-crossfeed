@@ -143,14 +143,16 @@ struct DumpView {
 };
 
 static bool parse_pw_dump(const std::string& json, DumpView& out) {
+    out = DumpView{};
     protocol::Json dump;
     if (!protocol::parse(json, dump) || dump.type != protocol::Json::Type::Array) return false;
 
     struct PortRef { std::string node; std::string port; };
     std::map<long long, std::string> node_names;                 // global id -> node name
+    std::map<long long, std::string> node_media;                 // global id -> media.class
     std::map<long long, PortRef> ports;                          // global id -> node/port
     std::map<std::string, std::set<std::string>> sink_playback;  // sink node -> port names
-    struct LinkRef { long long out_port = 0, in_port = 0; bool valid = false; };
+    struct LinkRef { long long out_port = -1, in_port = -1; bool valid = false; };
     std::vector<LinkRef> links;
 
     // Pass 1: nodes and metadata (PipeWire objects may appear in any order).
@@ -161,9 +163,11 @@ static bool parse_pw_dump(const std::string& json, DumpView& out) {
         const protocol::Json* info = object.find("info");
         const protocol::Json* props = info ? info->find("props") : nullptr;
         if (type.find("Interface:Node") != std::string::npos && props) {
+            if (id < 0) continue;
             const std::string node_name = props->text("node.name");
-            node_names[id] = node_name;
             const std::string media = props->text("media.class");
+            node_names[id] = node_name;
+            node_media[id] = media;
             if (media.rfind("Stream", 0) == 0) {
                 const std::string app_name = props->text("application.name");
                 if (!node_name.empty() && !app_name.empty()) {
@@ -176,9 +180,20 @@ static bool parse_pw_dump(const std::string& json, DumpView& out) {
             if (entries && entries->type == protocol::Json::Type::Array) {
                 for (const auto& entry : entries->array) {
                     if (entry.text("key") != "default.audio.sink") continue;
-                    if (const protocol::Json* value = entry.find("value"))
-                        out.default_sink = value->type == protocol::Json::Type::String
-                            ? value->string : value->text("name");
+                    if (const protocol::Json* value = entry.find("value")) {
+                        if (value->type == protocol::Json::Type::String) {
+                            protocol::Json inner;
+                            if (!value->string.empty() && value->string.front() == '{' &&
+                                protocol::parse(value->string, inner) &&
+                                inner.type == protocol::Json::Type::Object) {
+                                out.default_sink = inner.text("name");
+                            } else {
+                                out.default_sink = value->string;
+                            }
+                        } else {
+                            out.default_sink = value->text("name");
+                        }
+                    }
                 }
             }
         }
@@ -188,17 +203,22 @@ static bool parse_pw_dump(const std::string& json, DumpView& out) {
     for (const auto& object : dump.array) {
         if (object.type != protocol::Json::Type::Object) continue;
         const long long id = static_cast<long long>(object.numeric("id", -1));
+        if (id < 0) continue;
         const std::string type = object.text("type");
         const protocol::Json* info = object.find("info");
         const protocol::Json* props = info ? info->find("props") : nullptr;
         if (type.find("Interface:Port") != std::string::npos && props) {
             const long long node_id = static_cast<long long>(props->numeric("node.id", -1));
+            if (node_id < 0) continue;
             auto node_it = node_names.find(node_id);
             PortRef ref{node_it != node_names.end() ? node_it->second : std::string(),
                         props->text("port.name")};
             if (ref.node.empty() || ref.port.empty()) continue;
             ports[id] = ref;
-            if (ref.port.rfind("playback_", 0) == 0)
+            const std::string dir = props->text("port.direction");
+            const auto media_it = node_media.find(node_id);
+            const std::string& media = media_it != node_media.end() ? media_it->second : std::string();
+            if (ref.port.rfind("playback_", 0) == 0 && dir != "out" && media.rfind("Stream", 0) != 0)
                 sink_playback[ref.node].insert(ref.port);
         }
     }
@@ -212,7 +232,8 @@ static bool parse_pw_dump(const std::string& json, DumpView& out) {
             LinkRef link;
             link.out_port = static_cast<long long>(info->numeric("output-port-id", -1));
             link.in_port = static_cast<long long>(info->numeric("input-port-id", -1));
-            link.valid = ports.count(link.out_port) && ports.count(link.in_port);
+            link.valid = link.out_port >= 0 && link.in_port >= 0 &&
+                         ports.count(link.out_port) && ports.count(link.in_port);
             links.push_back(link);
         }
     }
@@ -346,7 +367,7 @@ std::string PipeWireBackend::get_output_state() const {
 
 bool PipeWireBackend::load_null_sink() {
     // 1. Check if module-null-sink for crossfeed is already loaded
-    FILE* fp = popen("pactl list short modules 2>/dev/null | grep module-null-sink | grep 'sink_name=crossfeed' | awk '{print $1}'", "r");
+    FILE* fp = popen("pactl list short modules 2>/dev/null | awk '/module-null-sink/ && /(^|[[:space:]])sink_name=crossfeed([[:space:]]|$)/ {print $1; exit}'", "r");
     if (fp) {
         char buf[64] = {0};
         if (fgets(buf, sizeof(buf), fp)) {
@@ -381,7 +402,8 @@ bool PipeWireBackend::load_null_sink() {
 }
 
 static long long sink_index_by_name(const char* sink_name) {
-    const std::string cmd = std::string("pactl list short sinks 2>/dev/null | grep -w '") + sink_name + "' | awk '{print $1}'";
+    if (!sink_name || !is_valid_port_name(sink_name)) return -1;
+    const std::string cmd = std::string("pactl list short sinks 2>/dev/null | awk '$2 == \"") + sink_name + "\" {print $1; exit}'";
     FILE* fp = popen(cmd.c_str(), "r");
     if (!fp) return -1;
     char buf[64] = {0};
@@ -415,8 +437,8 @@ void PipeWireBackend::migrate_inputs_to_crossfeed(bool fallback_shell) {
                           active_target_sink_, !active_target_sink_.empty());
     } else if (fallback_shell) {
         std::string init_move_cmd =
-            "cf_idx=$(pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'); "
-            "ee_idx=$(pactl list short sinks 2>/dev/null | grep -w 'easyeffects_sink' | awk '{print $1}'); "
+            "cf_idx=$(pactl list short sinks 2>/dev/null | awk '$2 == \"crossfeed\" {print $1; exit}'); "
+            "ee_idx=$(pactl list short sinks 2>/dev/null | awk '$2 == \"easyeffects_sink\" {print $1; exit}'); "
             "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
             "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" != \"$cf_idx\" ] && [ \"$s_idx\" != \"$ee_idx\" ] && pactl move-sink-input \"$id\" crossfeed 2>/dev/null; "
             "done";
@@ -477,7 +499,7 @@ void PipeWireBackend::unload_null_sink() {
 
     if (routing_active_.load() && !restore_sink.empty()) {
         std::string move_cmd =
-            "cf_idx=$(pactl list short sinks 2>/dev/null | grep -w 'crossfeed' | awk '{print $1}'); "
+            "cf_idx=$(pactl list short sinks 2>/dev/null | awk '$2 == \"crossfeed\" {print $1; exit}'); "
             "pactl list short sink-inputs 2>/dev/null | while read -r id s_idx rest; do "
             "  [ -n \"$id\" ] && [ -n \"$s_idx\" ] && [ \"$s_idx\" = \"$cf_idx\" ] && pactl move-sink-input \"$id\" \"" + restore_sink + "\" 2>/dev/null; "
             "done";
@@ -639,6 +661,11 @@ bool PipeWireBackend::reconcile_target(const DumpView& view) {
 }
 
 bool PipeWireBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32_t sample_rate, uint32_t buffer_frames) {
+    cleanup();
+    stop_requested_.store(false, std::memory_order_release);
+    failed_.store(false, std::memory_order_release);
+    if (!dsp || buffer_frames == 0 || buffer_frames > 65536) return false;
+
     dsp_ = dsp;
     sample_rate_ = sample_rate;
     buffer_frames_ = buffer_frames;
@@ -659,13 +686,21 @@ bool PipeWireBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, ui
     pw_initialized_ = true;
 
     loop_ = pw_main_loop_new(nullptr);
-    if (!loop_) return false;
+    if (!loop_) {
+        cleanup();
+        return false;
+    }
     control_timer_ = pw_loop_add_timer(pw_main_loop_get_loop(loop_),
         [](void* data, uint64_t) { static_cast<PipeWireBackend*>(data)->service_control(); }, this);
-    if (!control_timer_) return false;
-    timespec interval{0, 5000000}; // 5 ms; runs off the RT data thread.
-    if (pw_loop_update_timer(pw_main_loop_get_loop(loop_), control_timer_, &interval, &interval, false) < 0)
+    if (!control_timer_) {
+        cleanup();
         return false;
+    }
+    timespec interval{0, 5000000}; // 5 ms; runs off the RT data thread.
+    if (pw_loop_update_timer(pw_main_loop_get_loop(loop_), control_timer_, &interval, &interval, false) < 0) {
+        cleanup();
+        return false;
+    }
 
     struct pw_properties *props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Audio",
@@ -685,7 +720,10 @@ bool PipeWireBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, ui
         &filter_events,
         this
     );
-    if (!filter_) return false;
+    if (!filter_) {
+        cleanup();
+        return false;
+    }
 
     in_port_l_ = pw_filter_add_port(
         filter_, PW_DIRECTION_INPUT, PW_FILTER_PORT_FLAG_MAP_BUFFERS,
@@ -729,15 +767,22 @@ bool PipeWireBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, ui
         NULL, 0
     );
 
-    if (!in_port_l_ || !in_port_r_ || !out_port_l_ || !out_port_r_) return false;
+    if (!in_port_l_ || !in_port_r_ || !out_port_l_ || !out_port_r_) {
+        cleanup();
+        return false;
+    }
 
     if (pw_filter_connect(filter_, PW_FILTER_FLAG_RT_PROCESS, nullptr, 0) < 0) {
         std::cerr << "[crossfeed] Failed to connect pw_filter." << std::endl;
+        cleanup();
         return false;
     }
 
     dsp_->request_sample_rate(sample_rate_.load());
-    if (!dsp_->service_sample_rate()) return false;
+    if (!dsp_->service_sample_rate()) {
+        cleanup();
+        return false;
+    }
     return true;
 }
 
@@ -763,16 +808,20 @@ void PipeWireBackend::process_audio(struct spa_io_position *position) {
     buffer_frames_.store(n_samples, std::memory_order_relaxed);
     if (position) {
         const auto& rate = position->clock.rate;
-        const uint32_t hz = rate.num > 0 ? rate.denom / rate.num : 0;
+        const uint32_t hz = rate.num > 0
+            ? static_cast<uint32_t>((static_cast<uint64_t>(rate.denom) + rate.num / 2) / rate.num)
+            : 0;
         sample_rate_.store(hz, std::memory_order_relaxed);
         // Reported graph delay for this node, converted to microseconds;
         // 0 means "unknown". Relaxed: telemetry only, never audio decisions.
-        if (hz > 0 && position->clock.delay >= 0)
+        if (hz > 0 && position->clock.delay >= 0) {
+            const uint64_t delay_us = static_cast<uint64_t>(position->clock.delay) * 1000000ULL / hz;
             reported_latency_us_.store(
-                static_cast<uint32_t>(static_cast<uint64_t>(position->clock.delay) * 1000000u / hz),
+                static_cast<uint32_t>(std::min<uint64_t>(delay_us, 0xFFFFFFFFULL)),
                 std::memory_order_relaxed);
-        else
+        } else {
             reported_latency_us_.store(0, std::memory_order_relaxed);
+        }
         // A nonzero invalid rate keeps DSP in dry fallback until negotiation
         // supplies a supported rate. No getters, mutexes, or coefficient math.
         dsp_->request_sample_rate(hz == 0 ? 1 : hz);
@@ -898,11 +947,17 @@ bool PipeWireBackend::service_routing() {
         return false;
     };
 
+    const auto is_self_port = [](const std::string& port) {
+        const auto colon = port.find(':');
+        const std::string node = colon == std::string::npos ? port : port.substr(0, colon);
+        return is_crossfeed_sink(node);
+    };
+
     if (output_ready && !target_playback_fl_.empty()) {
         auto tgt_fl_it = graph.find(target_playback_fl_);
         if (tgt_fl_it != graph.end()) {
             for (const auto& src : tgt_fl_it->second.inputs) {
-                if (src.find("crossfeed") == std::string::npos && is_valid_port_name(src)) {
+                if (!is_self_port(src) && is_valid_port_name(src)) {
                     if (is_port_excluded(src)) continue; // Respect per-app exclusions!
                     const std::string redirected = "crossfeed:playback_FL";
                     if (safe_pw_link(src, redirected)) {
@@ -922,7 +977,7 @@ bool PipeWireBackend::service_routing() {
         auto tgt_fr_it = graph.find(target_playback_fr_);
         if (tgt_fr_it != graph.end()) {
             for (const auto& src : tgt_fr_it->second.inputs) {
-                if (src.find("crossfeed") == std::string::npos && is_valid_port_name(src)) {
+                if (!is_self_port(src) && is_valid_port_name(src)) {
                     if (is_port_excluded(src)) continue; // Respect per-app exclusions!
                     const std::string redirected = "crossfeed:playback_FR";
                     if (safe_pw_link(src, redirected)) {
@@ -1011,8 +1066,12 @@ void PipeWireBackend::restore_all_links() {
 
 bool PipeWireBackend::run() {
     if (!loop_ || !filter_) return false;
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        cleanup();
+        return !failed_.load();
+    }
 
-    running_.store(true);
+    running_.store(true, std::memory_order_release);
     link_thread_ = std::thread(&PipeWireBackend::link_manager_loop, this);
 
     std::cout << "[crossfeed] Native PipeWire DSP filter running. Real-time audio active.\n";

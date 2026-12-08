@@ -64,16 +64,29 @@ static bool safe_config_string(const std::string& value) {
     return true;
 }
 
+static bool valid_backend_name(const std::string& value) {
+    return value == "auto" || value == "pipewire" || value == "pulse" || value == "alsa";
+}
+
 bool Config::load_state(ConfigState& state) {
     std::string path = get_state_file_path();
-    std::ifstream file(path);
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        return false;
+    }
+    std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) {
         return false;
     }
 
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    std::string content = buffer.str();
+    // Cap read size to 64 KiB so a corrupt or special file never causes OOM.
+    std::string content(65537, '\0');
+    file.read(content.data(), static_cast<std::streamsize>(content.size()));
+    const auto read_bytes = static_cast<size_t>(file.gcount());
+    if (file.bad() || read_bytes > 65536) {
+        return true; // File existed; keep safe defaults for unreadable/oversized content.
+    }
+    content.resize(read_bytes);
 
     // One strict parse; absent, removed legacy, or wrong-typed fields keep defaults.
     protocol::Json doc;
@@ -94,9 +107,9 @@ bool Config::load_state(ConfigState& state) {
 
     state.limiter = doc.flag("limiter", state.limiter);
 
-    if (const std::string value = doc.text("backend", ""); !value.empty()) state.backend = value;
-    if (const std::string value = doc.text("target_sink", ""); !value.empty()) state.target_sink = value;
-    if (const std::string value = doc.text("alsa_in_device", ""); !value.empty()) state.alsa_in_device = value;
+    if (const std::string value = doc.text("backend", ""); valid_backend_name(value)) state.backend = value;
+    if (const std::string value = doc.text("target_sink", ""); safe_config_string(value)) state.target_sink = value;
+    if (const std::string value = doc.text("alsa_in_device", ""); safe_config_string(value)) state.alsa_in_device = value;
     state.excluded_apps.clear();
     if (const protocol::Json* apps = doc.find("excluded_apps"); apps && apps->type == protocol::Json::Type::Array) {
         for (const auto& entry : apps->array) {
@@ -131,11 +144,23 @@ bool Config::save_state(const ConfigState& state) {
     if (!ensure_dir(get_config_dir())) return false;
     std::string path = get_state_file_path();
 
-    // Reject malformed device/backend strings by falling back to defaults, so
-    // one bad value can never corrupt the saved state for every other field.
-    const std::string backend = safe_config_string(state.backend) ? state.backend : "auto";
+    // Reject malformed device/backend/numeric values by falling back to safe
+    // defaults/bounds so one bad value can never corrupt the saved JSON.
+    const std::string backend = valid_backend_name(state.backend) ? state.backend : "auto";
     const std::string target_sink = safe_config_string(state.target_sink) ? state.target_sink : "auto";
     const std::string alsa_in = safe_config_string(state.alsa_in_device) ? state.alsa_in_device : "default";
+    const auto sanitize_float = [](float val, float low, float high, float def) {
+        return std::isfinite(val) ? std::clamp(val, low, high) : def;
+    };
+    const float preamp_db = sanitize_float(state.preamp_db, -24.0f, 12.0f, 0.0f);
+    const float level_db = sanitize_float(state.level_db, MIN_LEVEL_DB, MAX_LEVEL_DB, DEFAULT_LEVEL_DB);
+    const float freq_hz = sanitize_float(state.freq_hz, MIN_FREQ_HZ, MAX_FREQ_HZ, DEFAULT_FREQ_HZ);
+    const float delay_us = sanitize_float(state.delay_us, MIN_DELAY_US, MAX_DELAY_US, DEFAULT_DELAY_US);
+    const uint32_t sample_rate = CrossfeedDSP::valid_sample_rate(static_cast<float>(state.sample_rate))
+        ? state.sample_rate : 48000u;
+    const uint32_t buffer_frames = (state.buffer_frames >= 1 && state.buffer_frames <= 65536)
+        ? state.buffer_frames : 256u;
+
     std::string excluded_json = "[";
     for (size_t i = 0; i < state.excluded_apps.size() && i < 32; ++i) {
         if (!Config::is_valid_app_name(state.excluded_apps[i])) continue;
@@ -148,19 +173,20 @@ bool Config::save_state(const ConfigState& state) {
     ss.imbue(std::locale::classic());
     ss << "{\n"
        << "  \"enabled\": " << (state.enabled ? "true" : "false") << ",\n"
-       << "  \"preamp_db\": " << state.preamp_db << ",\n"
-       << "  \"level_db\": " << state.level_db << ",\n"
-       << "  \"freq_hz\": " << state.freq_hz << ",\n"
-       << "  \"delay_us\": " << state.delay_us << ",\n"
+       << "  \"preamp_db\": " << preamp_db << ",\n"
+       << "  \"level_db\": " << level_db << ",\n"
+       << "  \"freq_hz\": " << freq_hz << ",\n"
+       << "  \"delay_us\": " << delay_us << ",\n"
        << "  \"limiter\": " << (state.limiter ? "true" : "false") << ",\n"
        << "  \"backend\": \"" << backend << "\",\n"
        << "  \"target_sink\": \"" << target_sink << "\",\n"
        << "  \"alsa_in_device\": \"" << alsa_in << "\",\n"
        << "  \"excluded_apps\": " << excluded_json << ",\n"
-       << "  \"sample_rate\": " << state.sample_rate << ",\n"
-       << "  \"buffer_frames\": " << state.buffer_frames << "\n"
+       << "  \"sample_rate\": " << sample_rate << ",\n"
+       << "  \"buffer_frames\": " << buffer_frames << "\n"
        << "}\n";
     const std::string text = ss.str();
+    if (text.size() > 65536) return false;
 
     std::string tmp_path = path + ".tmp-XXXXXX";
     const int fd = mkstemp(tmp_path.data());

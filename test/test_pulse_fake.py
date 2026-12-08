@@ -142,4 +142,20 @@ with session([[100, SPEAKERS], [101, CF]]) as (command, state):
     assert calls(state(), ["set-default-sink"]) == [["set-default-sink", "crossfeed"]]
     assert [m[1] for m in calls(state(), ["move-sink-input"])] == ["100"]
 
+# Unrelated module `sink_name=crossfeed_other` and sink `usb.crossfeed.dac` must NOT
+# collide with exact `crossfeed` module/sink matching.
+ALT_SINKS = [[2, "usb.crossfeed.dac"], [CF, "crossfeed"], [SPEAKERS, "analog.speakers"]]
+with session([[100, 2], [101, CF]], sinks=ALT_SINKS,
+             modules=["module-null-sink sink_name=crossfeed_other"]) as (command, state):
+    assert command("PRIME analog.speakers analog.speakers") == "ok"
+    assert command("LOAD") == "loaded"
+    assert len(calls(state(), ["load-module"])) == 1
+    moved = calls(state(), ["move-sink-input"])
+    assert [m[1] for m in moved] == ["100"], moved
+    assert command("UNLOAD") == "unloaded"
+    moved = calls(state(), ["move-sink-input"])
+    assert [m[1] for m in moved] == ["100", "101"], moved
+    assert moved[1][2] == "analog.speakers"
+    assert len(calls(state(), ["unload-module"])) == 1
+
 print("PASS: Pulse load/unload only moves streams on the crossfeed sink; hostile sink names are never passed to shell.")

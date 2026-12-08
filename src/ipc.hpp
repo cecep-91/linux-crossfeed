@@ -29,6 +29,7 @@ private:
     ConfigState* config_;
     std::string socket_path_;
     int server_fd_ = -1;
+    int wake_fd_ = -1;
     std::atomic<bool> running_{false};
     std::thread server_thread_;
     std::function<void()> stop_callback_;

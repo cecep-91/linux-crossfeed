@@ -17,6 +17,7 @@ public:
     ~GuiTray();
 
     AppIndicator* indicator() const { return indicator_; }
+    GtkWidget* menu() const { return menu_; }
 
     // Creates the indicator and menu. Main thread only; call once, not in
     // preview mode.
@@ -25,6 +26,10 @@ public:
     // Status refresh from the GUI thread; each is a no-op before build().
     void apply_stopped();
     void apply_running(const GuiEngineState& state);
+    void set_action_pending(bool pending);
+
+    // Presents the main window while preserving opt-in card visibility.
+    void show_window();
 
     // First run only: notify that closing the window keeps audio playing.
     void maybe_notify();
@@ -40,6 +45,7 @@ private:
     GtkWidget* status_item_ = nullptr;
     GtkWidget* toggle_item_ = nullptr;
     GtkWidget* engine_item_ = nullptr;
+    bool action_pending_ = false;
     bool notice_done_ = false; // Main thread only.
 };
 

@@ -4,11 +4,13 @@
 // Pure file/command helpers, usable from CLI and GUI alike; never touches a
 // live sound server. Unit content is a single template so tests can pin it.
 #include "config.hpp"
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace crossfeed {
 
@@ -44,14 +46,30 @@ inline std::string autostart_desktop_path() {
 }
 
 inline bool write_file_if(const std::string& path, const std::string& content) {
-    if (path.empty()) return false;
+    if (path.empty() || content.size() > 65536) return false;
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
     if (ec) return false;
-    std::ofstream out(path);
-    if (!out.is_open()) return false;
-    out << content;
-    return out.good();
+    std::string tmp_path = path + ".tmp-XXXXXX";
+    const int fd = mkstemp(tmp_path.data());
+    if (fd < 0) return false;
+    (void)fchmod(fd, 0644);
+    size_t offset = 0;
+    while (offset < content.size()) {
+        const ssize_t n = write(fd, content.data() + offset, content.size() - offset);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        offset += static_cast<size_t>(n);
+    }
+    const bool complete = offset == content.size() && fsync(fd) == 0;
+    const bool closed = close(fd) == 0;
+    const bool ok = complete && closed && std::rename(tmp_path.c_str(), path.c_str()) == 0;
+    if (!ok) unlink(tmp_path.c_str());
+    return ok;
 }
 
 inline bool systemd_available() {

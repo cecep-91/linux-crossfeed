@@ -4,7 +4,7 @@
 // CROSSFEED_VERSION from its VERSION variable; keep this default in sync when
 // bumping a release. Used by IPC HELLO and the GUI About dialog.
 #ifndef CROSSFEED_VERSION
-#define CROSSFEED_VERSION "2.8.0"
+#define CROSSFEED_VERSION "3.0.0"
 #endif
 
 namespace crossfeed {

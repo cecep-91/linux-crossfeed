@@ -74,8 +74,8 @@ public:
             return buffer_[idx];
         }
 
-        if (delay_samples > static_cast<float>(BUFFER_SIZE - 2)) {
-            delay_samples = static_cast<float>(BUFFER_SIZE - 2);
+        if (delay_samples > static_cast<float>(BUFFER_SIZE - 3)) {
+            delay_samples = static_cast<float>(BUFFER_SIZE - 3);
         }
 
         int int_delay = static_cast<int>(delay_samples);
@@ -166,6 +166,7 @@ public:
 
     // Register a sample and return the maximum over the last `window_` samples.
     float process(float sample) noexcept {
+        if (std::isnan(sample)) sample = 0.0f;
         const unsigned now = write_idx_++;
         while (head_ != tail_ && now - indexes_[head_] >= window_)
             head_ = (head_ + 1) & (CAPACITY - 1);
@@ -283,23 +284,26 @@ private:
     // Three owners: writer, atomic exchange slot, reader. Writers serialize;
     // exactly one audio thread may call either process method at a time.
     static constexpr unsigned DIRTY = 4;
+    static constexpr uint64_t RATE_REQUESTED_BIT = uint64_t{1} << 32;
     struct ControlSnapshot {
-        FilterParams current, slots[2];
-        bool valid[2] = {false, false};
+        FilterParams current;
         uint64_t meter_reset = 0;
     };
-    ControlSnapshot param_buffers_[3], control_snapshot_, pending_snapshot_;
+    ControlSnapshot param_buffers_[3], pending_snapshot_;
 
     FilterParams requested_params_;
     FilterParams control_params_;
+    FilterParams slots_[2];
+    bool slot_valid_[2] = {false, false};
+    uint64_t control_meter_reset_ = 0;
     unsigned write_idx_ = 0; // Protected by write_mutex_.
     unsigned read_idx_ = 1;  // Audio thread only.
     std::atomic<unsigned> exchange_idx_{2};
     mutable std::mutex write_mutex_;
     std::atomic<bool> reset_requested_{false};
-    std::atomic<uint32_t> requested_rate_{0};
+    std::atomic<uint64_t> requested_rate_{0};
     static_assert(std::atomic<unsigned>::is_always_lock_free, "RT indices must be lock-free");
-    static_assert(std::atomic<uint32_t>::is_always_lock_free, "RT rates must be lock-free");
+    static_assert(std::atomic<uint64_t>::is_always_lock_free, "RT rates must be lock-free");
     static_assert(std::atomic<bool>::is_always_lock_free, "RT reset flag must be lock-free");
 
     struct Engine {
@@ -314,7 +318,6 @@ private:
         void process(float l, float r, float& out_l, float& out_r) noexcept;
     };
     Engine engines_[2];
-    FilterParams pending_params_;
     unsigned active_engine_ = 0;
     unsigned fade_remaining_ = 0;
     unsigned fade_length_ = 1;
@@ -347,10 +350,11 @@ private:
     unsigned tp_hist_fill_ = 0;
     float block_tp_in_ = 0, block_tp_out_ = 0;
     double block_rms_sum_ = 0; // Sum of (l^2 + r^2) over the block.
-    unsigned block_frames_ = 0;
+    size_t block_frames_ = 0;
     float block_limiter_gain_ = 1.0f; // Audio thread only; per-block minimum.
     bool block_input_invalid_ = false; // Audio thread only; per-block detection.
     bool input_reset_pending_ = false; // Audio thread only; state purge at next block.
+    void reset_block_meters() noexcept;
     void reset_true_peak_history() noexcept;
     void meter_sample(float l, float r, float out_l, float out_r) noexcept;
     void publish_meters() noexcept;

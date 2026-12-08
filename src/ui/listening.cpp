@@ -1,6 +1,6 @@
-// A/B audition card: bypass choice, session slots, meters, safety limiter,
-// and the GUI-only display preferences. Definitions for the members declared
-// in src/gui_app.hpp.
+// "Hear the difference" comparison card: bypass choice, session A/B slots,
+// stereo peak meters, safety limiter, and GUI-only display preferences stored
+// in gui.ini. Definitions for members declared in src/gui_app.hpp.
 #include "../gui_app.hpp"
 
 namespace crossfeed {
@@ -33,7 +33,7 @@ bool CrossfeedGuiApp::save_comparison_preference(bool visible) {
     return save_gui_bool("show_comparison", visible);
 }
 
-double CrossfeedGuiApp::gain_db(float gain) { return 20 * std::log10(std::max(1e-6f, gain)); }
+double CrossfeedGuiApp::gain_db(float gain) { return 20.0 * std::log10(std::max(1e-6f, gain)); }
 
 FilterParams CrossfeedGuiApp::current_sound() const {
     FilterParams p;
@@ -48,46 +48,65 @@ FilterParams CrossfeedGuiApp::current_sound() const {
 }
 
 void CrossfeedGuiApp::show_listening_error(const std::string& error) {
-    GtkWidget* dialog = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL,
+    GtkWidget* dialog = gtk_message_dialog_new(window ? GTK_WINDOW(window) : nullptr, GTK_DIALOG_MODAL,
         GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", error.c_str());
-    gtk_dialog_run(GTK_DIALOG(dialog)); gtk_widget_destroy(dialog);
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
 }
 
 bool CrossfeedGuiApp::listening_command(const std::string& command) {
+    if (command == "METERS RESET") {
+        state.listening = {};
+        state.limiting_db = 0.0f;
+        meters_reset_pending_ = true;
+        input_meter.reset();
+        output_meter.reset();
+        update_ui();
+        if (preview_mode) {
+            return true;
+        }
+    }
     if (preview_mode) {
         if (command == "AB STORE A" || command == "AB STORE B") {
-            unsigned slot = command.back() == 'A' ? 0 : 1;
+            const unsigned slot = command.back() == 'A' ? 0 : 1;
             preview_slots[slot] = current_sound();
             state.slot_params[slot] = current_sound();
             state.slots[slot] = true;
         } else if (command == "AB A" || command == "AB B") {
-            unsigned slot = command.back() == 'A' ? 0 : 1;
+            const unsigned slot = command.back() == 'A' ? 0 : 1;
             if (!state.slots[slot]) return false;
             const auto& p = preview_slots[slot];
             state.limiter = p.limiter;
             apply_params(true, p.level_db, p.freq_hz, p.delay_us);
+            return true;
         } else if (command == "AB DRY" || command == "ON") {
-            state.enabled = command == "ON";
+            ++param_edit_seq_;
+            state.enabled = (command == "ON");
         }
-        update_ui(); return true;
+        update_ui();
+        return true;
     }
     if (command == "AB STORE A" || command == "AB STORE B") {
-        unsigned slot = command.back() == 'A' ? 0 : 1;
+        const unsigned slot = command.back() == 'A' ? 0 : 1;
         state.slot_params[slot] = current_sound();
         state.slots[slot] = true;
     }
-    // Flush a pending slider update before a store/recall transaction.
+    // Flush any pending debounced slider update before a store/recall transaction.
     if (slider_ipc_timeout_id) {
-        g_source_remove(slider_ipc_timeout_id); slider_ipc_timeout_id = 0;
+        g_source_remove(slider_ipc_timeout_id);
+        slider_ipc_timeout_id = 0;
         send_current_params_to_engine();
     }
+    ++param_edit_seq_;
     bridge_post([command] {
         std::string response;
         IpcClient::send_command(Config::get_socket_path(), command, response);
         return response;
     }, [this](const std::string& response) {
-        if (response.find("\"error\"") != std::string::npos)
-            show_listening_error("The engine could not apply this action. Restart an older engine after updating, and store a slot before recalling it.");
+        if (response.find("\"error\"") != std::string::npos) {
+            show_listening_error(
+                "The engine could not apply this action. Restart an older engine after updating, and store a slot before recalling it.");
+        }
         refresh_from_engine();
     });
     return true;
@@ -104,6 +123,11 @@ GtkWidget* CrossfeedGuiApp::listening_button(const char* label, const char* comm
 }
 
 void CrossfeedGuiApp::apply_meters(const std::string& resp) {
+    if (meters_reset_pending_) {
+        if (resp == last_meters_resp_) return; // Audio graph idle; ignore frozen pre-reset snapshot.
+        meters_reset_pending_ = false;
+    }
+    last_meters_resp_ = resp;
     protocol::Json doc;
     if (!protocol::parse(resp, doc) || doc.type != protocol::Json::Type::Object) return;
     const gint64 now_ms = g_get_monotonic_time() / 1000;
@@ -121,12 +145,15 @@ void CrossfeedGuiApp::apply_meters(const std::string& resp) {
         else std::snprintf(gr, sizeof(gr), "No limiting");
         gtk_label_set_text(GTK_LABEL(gr_label), gr);
     }
-    gtk_label_set_text(GTK_LABEL(clip_notice), state.listening.output_clip ?
-        "Output is too loud. Open Volume & meters and lower Output volume." :
-        state.listening.input_invalid ? "Bad audio data from source (fixed)" :
-        "The incoming audio has clipped. Lower the volume in the source app.");
-    gtk_widget_set_visible(clip_notice, !preview_mode &&
-        (state.listening.input_clip || state.listening.output_clip || state.listening.input_invalid));
+    if (clip_notice) {
+        gtk_label_set_text(GTK_LABEL(clip_notice), state.listening.output_clip
+            ? "Output is too loud. Open Volume & meters and lower Output volume."
+            : (state.listening.input_invalid
+                ? "Bad audio data from source (fixed)"
+                : "The incoming audio has clipped. Lower the volume in the source app."));
+        gtk_widget_set_visible(clip_notice, !preview_mode &&
+            (state.listening.input_clip || state.listening.output_clip || state.listening.input_invalid));
+    }
 }
 
 void CrossfeedGuiApp::start_meters_poll() {
@@ -156,29 +183,34 @@ void CrossfeedGuiApp::stop_meters_poll() {
 
 void CrossfeedGuiApp::update_listening() {
     if (!trim_label) return;
-    gtk_adjustment_set_value(preamp_adj, state.preamp_db);
+    if (preamp_adj && std::fabs(gtk_adjustment_get_value(preamp_adj) - state.preamp_db) > 0.005) {
+        gtk_adjustment_set_value(preamp_adj, state.preamp_db);
+    }
     std::ostringstream text;
     text.imbue(std::locale::classic());
     if (preview_mode) text << "Preview · no audio. ";
-    text << std::fixed << std::setprecision(1) << "Shared Output volume: " << state.preamp_db
-         << " dB on both options. Centered mono stays 0.0 dB when Extra delay is 0 µs.";
+    text << std::fixed << std::setprecision(1) << "Shared Output volume: " << std::showpos << state.preamp_db
+         << std::noshowpos << " dB on both options. Centered mono stays 0.0 dB when Extra delay is 0 µs.";
     gtk_label_set_text(GTK_LABEL(trim_label), text.str().c_str());
 
-    for (unsigned i = 0; i < 4; ++i)
+    for (unsigned i = 0; i < 4; ++i) {
         gtk_widget_set_sensitive(comparison_buttons[i], i < 2 || state.slots[i - 2]);
+    }
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(comparison_buttons[state.enabled ? 1 : 0]), TRUE);
     for (unsigned i = 0; i < 2; ++i) {
         const bool active = i == (state.enabled ? 1u : 0u);
         const char* name = i == 0 ? "Original audio" : "With crossfeed";
         const std::string label = std::string(active ? "✓ " : "") + name;
         gtk_button_set_label(GTK_BUTTON(comparison_buttons[i]), label.c_str());
-        GtkStyleContext* style = gtk_widget_get_style_context(comparison_buttons[i]);
-        if (active) gtk_style_context_add_class(style, "suggested-action");
-        else gtk_style_context_remove_class(style, "suggested-action");
-        const bool selected = preview_mode ? (state.enabled && state.slots[i] && CrossfeedDSP::same_sound(current_sound(), preview_slots[i])) : state.slot_active[i];
-        GtkStyleContext* slot_style = gtk_widget_get_style_context(comparison_buttons[i + 2]);
-        if (selected) gtk_style_context_add_class(slot_style, "suggested-action");
-        else gtk_style_context_remove_class(slot_style, "suggested-action");
+        if (active) add_class(comparison_buttons[i], "suggested-action");
+        else remove_class(comparison_buttons[i], "suggested-action");
+
+        const bool selected = preview_mode
+            ? (state.enabled && state.slots[i] && CrossfeedDSP::same_sound(current_sound(), preview_slots[i]))
+            : state.slot_active[i];
+        if (selected) add_class(comparison_buttons[i + 2], "suggested-action");
+        else remove_class(comparison_buttons[i + 2], "suggested-action");
+
         gtk_widget_set_sensitive(store_buttons[i], TRUE);
         const std::string letter = i == 0 ? "A" : "B";
         gtk_button_set_label(GTK_BUTTON(store_buttons[i]),
@@ -196,13 +228,15 @@ void CrossfeedGuiApp::update_listening() {
             if (sp.limiter) sl << " · Limiter";
             gtk_label_set_text(GTK_LABEL(slot_labels[i]), sl.str().c_str());
         }
-        gtk_widget_set_tooltip_text(comparison_buttons[i + 2], !state.slots[i] ?
-            "Choose a preset or adjust the sound, then save it here first." : "Listen with these saved settings.");
+        gtk_widget_set_tooltip_text(comparison_buttons[i + 2], !state.slots[i]
+            ? "Choose a preset or adjust the sound, then save it here first."
+            : "Listen with these saved settings.");
     }
-    gtk_label_set_text(GTK_LABEL(clip_notice), state.listening.output_clip ?
-        "Output is too loud. Open Volume & meters and lower Output volume." :
-        state.listening.input_invalid ? "Bad audio data from source (fixed)" :
-        "The incoming audio has clipped. Lower the volume in the source app.");
+    gtk_label_set_text(GTK_LABEL(clip_notice), state.listening.output_clip
+        ? "Output is too loud. Open Volume & meters and lower Output volume."
+        : (state.listening.input_invalid
+            ? "Bad audio data from source (fixed)"
+            : "The incoming audio has clipped. Lower the volume in the source app."));
     gtk_widget_set_visible(clip_notice, !preview_mode &&
         (state.listening.input_clip || state.listening.output_clip || state.listening.input_invalid));
     const gint64 now_ms = g_get_monotonic_time() / 1000;
@@ -210,13 +244,13 @@ void CrossfeedGuiApp::update_listening() {
         input_meter.update(0.0f, 0.0f, now_ms);
         output_meter.update(0.0f, 0.0f, now_ms);
     }
-    if (limiter_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(limiter_check)) != state.limiter)
+    if (limiter_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(limiter_check)) != state.limiter) {
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(limiter_check), state.limiter);
+    }
     if (gr_label) {
         char gr[80];
         if (preview_mode) std::snprintf(gr, sizeof(gr), "Safety limiter preview - no telemetry");
-        else if (state.limiting_db > 0.05f)
-            std::snprintf(gr, sizeof(gr), "Limiting  -%.1f dB", state.limiting_db);
+        else if (state.limiting_db > 0.05f) std::snprintf(gr, sizeof(gr), "Limiting  -%.1f dB", state.limiting_db);
         else std::snprintf(gr, sizeof(gr), "No limiting");
         gtk_label_set_text(GTK_LABEL(gr_label), gr);
     }
@@ -230,7 +264,12 @@ void CrossfeedGuiApp::update_listening() {
 GtkWidget* CrossfeedGuiApp::build_listening() {
     listening_card = make_card();
     GtkWidget* card = listening_card;
-    gtk_box_pack_start(GTK_BOX(card), make_label("A/B Audition", "cf-heading"), FALSE, FALSE, 0);
+
+    GtkWidget* header_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(header_row), make_label("Hear the difference", "cf-title"), TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(header_row), make_pill("Level-matched A/B", "cf-voicing-badge"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), header_row, FALSE, FALSE, 0);
+
     GtkWidget* choices = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_box_set_homogeneous(GTK_BOX(choices), TRUE);
     add_class(choices, "linked");
@@ -242,9 +281,9 @@ GtkWidget* CrossfeedGuiApp::build_listening() {
         comparison_buttons[i] = button;
         gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(button), FALSE);
         atk_object_set_name(gtk_widget_get_accessible(button), labels[i]);
-        gtk_widget_set_tooltip_text(button, i == 0 ?
-            "Bypass crossfeed (Original audio). Output volume still applies." :
-            "Active crossfeed processing.");
+        gtk_widget_set_tooltip_text(button, i == 0
+            ? "Bypass crossfeed (Original audio). Shared Output volume still applies."
+            : "Active crossfeed processing.");
         g_object_set_data_full(G_OBJECT(button), "listening-command", g_strdup(commands[i]), g_free);
         g_signal_connect(button, "toggled", G_CALLBACK(+[](GtkToggleButton* b, gpointer data) {
             auto* app = static_cast<CrossfeedGuiApp*>(data);
@@ -260,7 +299,8 @@ GtkWidget* CrossfeedGuiApp::build_listening() {
     gtk_box_pack_start(GTK_BOX(card), trim_label, FALSE, FALSE, 0);
 
     compare_expander = gtk_expander_new("A/B Quick Slots");
-    gtk_widget_set_tooltip_text(compare_expander, "Store current settings into session slots A and B for fast A/B comparison.");
+    gtk_widget_set_tooltip_text(compare_expander,
+        "Store current settings into session slots A and B for instant A/B comparison.");
     GtkWidget* comparison = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_margin_top(comparison, 8);
     GtkWidget* slots = responsive_grid();
@@ -270,9 +310,14 @@ GtkWidget* CrossfeedGuiApp::build_listening() {
         gtk_box_pack_start(GTK_BOX(column), make_label(i == 0 ? "Slot A" : "Slot B", "cf-heading"), FALSE, FALSE, 0);
         slot_labels[i] = make_label("No settings saved yet.", "dim-label");
         gtk_box_pack_start(GTK_BOX(column), slot_labels[i], FALSE, FALSE, 0);
-        store_buttons[i] = listening_button(i == 0 ? "Save current as A" : "Save current as B", i == 0 ? "AB STORE A" : "AB STORE B");
-        gtk_widget_set_tooltip_text(store_buttons[i], "Remember current settings in this slot. Output volume stays shared.");
-        comparison_buttons[i + 2] = listening_button(i == 0 ? "Listen to A" : "Listen to B", i == 0 ? "AB A" : "AB B");
+        store_buttons[i] = listening_button(
+            i == 0 ? "Save current as A" : "Save current as B",
+            i == 0 ? "AB STORE A" : "AB STORE B");
+        gtk_widget_set_tooltip_text(store_buttons[i],
+            "Remember current settings in this session slot. Output volume stays shared.");
+        comparison_buttons[i + 2] = listening_button(
+            i == 0 ? "Listen to A" : "Listen to B",
+            i == 0 ? "AB A" : "AB B");
         gtk_box_pack_start(GTK_BOX(column), store_buttons[i], FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(column), comparison_buttons[i + 2], FALSE, FALSE, 0);
         gtk_container_add(GTK_CONTAINER(slots), column);
@@ -299,48 +344,58 @@ GtkWidget* CrossfeedGuiApp::build_listening() {
     peak_label = make_label("", "dim-label");
     gtk_box_pack_start(GTK_BOX(volume), peak_label, FALSE, FALSE, 0);
     GtkWidget* clear = listening_button("Clear peak readings", "METERS RESET");
-    gtk_widget_set_tooltip_text(clear, "Clear the highest recorded levels and clipping warnings. This does not change the sound.");
+    gtk_widget_set_tooltip_text(clear,
+        "Clear the highest recorded levels and clipping warnings. This does not change the sound.");
     gtk_widget_set_halign(clear, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(volume), clear, FALSE, FALSE, 0);
-    GtkWidget* preamp = add_control("Output volume", "Changes both listening options equally. Lower it if the output clips.", "dB",
-        0, -24, 12, .5, 1, preamp_adj, preamp_scale, preamp_spin);
+
+    GtkWidget* preamp = add_control(
+        "Output volume",
+        "Changes both listening options equally. Lower it if the output clips.",
+        "dB", 0, -24, 12, 0.5, 1, preamp_adj, preamp_scale, preamp_spin);
     g_signal_handlers_disconnect_by_func(preamp_adj, reinterpret_cast<gpointer>(on_any_slider_changed), this);
     g_signal_connect(preamp_adj, "value-changed", G_CALLBACK(+[](GtkAdjustment* adjustment, gpointer data) {
         auto* app = static_cast<CrossfeedGuiApp*>(data);
         if (app->suppress_events) return;
-        app->state.preamp_db = gtk_adjustment_get_value(adjustment);
-        if (!app->preview_mode) {
-            std::ostringstream cmd; cmd.imbue(std::locale::classic());
-            cmd << "SET preamp=" << app->state.preamp_db;
-            app->listening_command(cmd.str());
-        } else app->update_ui();
+        ++app->param_edit_seq_;
+        app->state.preamp_db = static_cast<float>(gtk_adjustment_get_value(adjustment));
+        app->update_preset_and_subtitle();
+        app->update_response();
+        app->suppress_events = true;
+        app->update_listening();
+        app->suppress_events = false;
+        app->schedule_param_sync();
     }), this);
     gtk_box_pack_start(GTK_BOX(volume), preamp, FALSE, FALSE, 0);
-    limiter_check = gtk_check_button_new_with_label("Safety limiter");
+
+    limiter_check = gtk_check_button_new_with_label("Safety limiter (-0.1 dBFS lookahead ceiling)");
     gtk_widget_set_tooltip_text(limiter_check,
-        "Hold the output at -0.1 dBFS with a 5 ms stereo-linked lookahead limiter.\nPrevents digital clipping when raising volume. Check the GR readout above when it works.");
+        "Hold the output at -0.1 dBFS with a 5 ms stereo-linked 4x-ISP lookahead limiter.\n"
+        "Prevents digital clipping when raising volume. Check the GR readout above when active.");
     atk_object_set_name(gtk_widget_get_accessible(limiter_check), "Safety limiter");
     g_signal_connect(limiter_check, "toggled", G_CALLBACK(+[](GtkToggleButton* button, gpointer data) {
         auto* app = static_cast<CrossfeedGuiApp*>(data);
         if (app->suppress_events) return;
         const bool active = gtk_toggle_button_get_active(button);
         app->state.limiter = active;
-        if (app->preview_mode) {
-            app->update_ui();
-            return;
+        if (!app->preview_mode) {
+            app->listening_command(std::string("SET limiter=") + (active ? "1" : "0"));
         }
-        app->listening_command(std::string("SET limiter=") + (active ? "1" : "0"));
+        app->update_ui();
     }), this);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(limiter_check), FALSE);
     gtk_box_pack_start(GTK_BOX(volume), limiter_check, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(volume_expander), volume);
     gtk_box_pack_start(GTK_BOX(card), volume_expander, FALSE, FALSE, 0);
+
     clip_notice = make_label("", "cf-warning-banner");
     gtk_widget_set_no_show_all(clip_notice, TRUE);
     gtk_box_pack_start(GTK_BOX(card), clip_notice, FALSE, FALSE, 0);
+
     gtk_widget_show_all(card);
-    gtk_widget_set_no_show_all(card, TRUE); // Window/tray show_all must not expose opt-in tools.
+    gtk_widget_set_no_show_all(card, TRUE); // Window/tray show_all must NEVER expose opt-in comparison tools.
     gtk_widget_set_visible(card, show_comparison);
+    if (show_comparison && !preview_mode) start_meters_poll();
     return card;
 }
 

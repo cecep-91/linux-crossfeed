@@ -1,3 +1,27 @@
+# Crossfeed 3.0.0 — Complementary 1st-Order DSP, Theme-Native GTK3 Studio UI & Isolated E2E Verification
+
+- **Unified 1st-Order Complementary Crossfeed DSP**:
+  - Replaced the dual-mode biquad/all-pass filter with a unified 1st-order complementary crossfeed network ($D(z) = 1 - k \cdot L_1(z)$, $C(z) = k \cdot L_1(z) \cdot z^{-d}$ with $g = 10^{\text{level\_db}/20}$ and $k = g / (1 + g)$), delivering exact $|\text{level\_db}|$ low-frequency separation across `−30` to `−3 dB`.
+  - Guarantees an exact `0.00 dB` flat centered mono sum ($L + R$) across the entire spectrum at `0 µs` extra delay—eliminating the mid-bass mono notch—while $L_1(z)$ naturally provides realistic low-frequency interaural group delay (`~255–345 µs` at `100 Hz`), supplemented by optional sub-sample Catmull-Rom / linear fractional extra delay (`0–500 µs`).
+  - Six factory presets (`Jan Meier`, `Chu Moy`, `Bauer BS2B`, `Linkwitz`, `Studio 30°`, and `JM-1 Diffuse` for diffuse-field IEMs), plus portable `.crossfeed` v3 user presets (backward-compatible with v1 and v2 files).
+  - Shared output stage on both processed and bypassed (`Original audio`) paths: `−24` to `+12 dB` output volume (`preamp_db`) and an optional `5 ms` stereo-linked `4×` Catmull-Rom inter-sample true-peak lookahead limiter (`−0.1 dBFS` ceiling), smoothed with `20 ms` dual-engine crossfades.
+  - Lock-free inverse triple-buffer telemetry reporting per-channel block peaks, `4×` oversampled true peaks (`tp_in`, `tp_out`), `~24 dB/s` decaying envelopes (`env_in_*`, `env_out_*`), stereo RMS, clip/non-finite fault latches, and gain reduction, with automatic filter-state recovery after non-finite input samples.
+- **Theme-Native GTK3 Interface & Interactive Response Graph**:
+  - Modularized GUI architecture extracting `GuiBridge` (non-blocking engine worker + monotonic edit-sequence snap-back protection) and `GuiTray` (`AppIndicator` lifecycle), alongside `src/ui/{window,listening,library,response}.cpp`.
+  - 100% GTK3 semantic theme-token styling (`@theme_bg_color`, `@theme_fg_color`, `@theme_base_color`, `@theme_selected_bg_color`, `@borders`, `@success_color`, `@warning_color`, `@error_color`) with contrast-checked Cairo rendering across light, dark, and `HighContrast` themes.
+  - Preset identity header featuring a quick factory preset selector, live lineage badge (`Factory preset`, `Saved preset`, `Modified · <Origin>`), active mode pill (`Pure 1st-Order · Flat Mono`, `Delayed · +<N> µs`, `Bypassed · Original`, `Passthrough · Dry`), and instant reset (`Ctrl+R`).
+  - Recessed steady-state transfer-response chart with bold `0 dB` unity reference, shaded low-frequency blend envelope, non-destructive preset and A/B slot ghost overlays, draggable `fc` crossover marker, pointer crosshair + HUD readout, and keyboard inspection/nudging (`Left`/`Right`, `Ctrl+Left`/`Right`, `Home`/`End`, `Shift+Left`/`Right`).
+  - Dedicated `Tune`, `Presets`, and `Saved` workspaces (`Alt+1`..`Alt+3`) with tactile `− / +` studio tiles and scroll-wheel protection, plus the opt-in **Hear the difference** comparison card (**Menu → Show comparison tools**, stored in `gui.ini`) with `Original audio` / `With crossfeed`, **A/B Quick Slots**, `L/R` peak meters, `Output volume`, and `Safety limiter`.
+- **Multiplexed Non-Blocking IPC, Routing & Self-Updater Hardening**:
+  - Single-threaded multiplexed `poll()` + `eventfd` Unix-socket IPC server handling up to 64 concurrent non-blocking clients with `500 ms` deadlines, `4 KiB` frame limits, `SO_PEERCRED` UID checks, stale-socket recovery, and strict rejection of truncated command frames.
+  - Hardened native PipeWire sink scoring and restoration (wired headphones prioritized over generic USB speakers and Bluetooth codecs; delimited `dp` token matching preserves DAC names like `DragonFly`; persisted per-application exclusions via `apps`, `exclude`, and `include`).
+  - Bounded PulseAudio server discovery, explicit experimental ALSA `--alsa-in` validation (`snd-aloop` guidance and mismatched capture/playback rate rejection), `signalfd` shutdown handling, and `SHA256SUMS`-verified upgrades with untrusted-CWD script protection.
+- **Modernized Per-Variant Build & Isolated Real-Environment E2E Suite**:
+  - Isolated `build/{std,asan,tsan}/` object trees with `-MMD -MP` dependency tracking, per-TU external header flags, `.deb`/`.rpm`/`.xbps` packaging hardening, and a steady-state DSP throughput regression gate (`make test-perf`).
+  - Comprehensive `make test-all` matrix adding `test/test_e2e_real_env.py` (hermetically isolated real PipeWire+WirePlumber, PipeWire-Pulse, and ALSA loopback E2E tests proving zero host `$XDG_RUNTIME_DIR` mutations), headless GTK3 + ASan/UBSan verification (`make test-gui-headless`, `make test-gui-sanitize`), and sanitized routing suites (`make test-routing-sanitize`, `make test-routing-tsan`).
+
+---
+
 # Crossfeed 2.8.0 — Acoustic Voicing Architecture, Live Response Preview & Robust App Routing
 
 - **Acoustic Voicing Architecture**:

@@ -69,18 +69,21 @@ inline int apply_app_routing(const std::vector<SinkInput>& inputs,
                              long long crossfeed_index, long long easyeffects_index,
                              const std::string& destination, const std::string& fallback,
                              bool have_fallback) {
+    const bool dest_valid = is_valid_port_name(destination);
+    const bool fallback_valid = have_fallback && is_valid_port_name(fallback);
     int moves = 0;
     for (const auto& input : inputs) {
+        if (input.index < 0) continue;
         const bool excluded_now = input_excluded(input, excluded);
         if (excluded_now) {
-            if (have_fallback && !fallback.empty() && input.sink == crossfeed_index) {
+            if (fallback_valid && input.sink == crossfeed_index) {
                 std::string cmd = "pactl move-sink-input " + std::to_string(input.index) +
                     " \"" + fallback + "\" 2>/dev/null";
                 if (system(cmd.c_str()) == 0) ++moves;
             }
             continue;
         }
-        if (input.sink == crossfeed_index || input.sink == easyeffects_index) continue;
+        if (!dest_valid || input.sink == crossfeed_index || input.sink == easyeffects_index) continue;
         std::string cmd = "pactl move-sink-input " + std::to_string(input.index) +
             " \"" + destination + "\" 2>/dev/null";
         if (system(cmd.c_str()) == 0) ++moves;

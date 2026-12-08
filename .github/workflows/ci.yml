@@ -10,34 +10,49 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: shellcheck
+      - name: shellcheck and python syntax check
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck
+          sudo apt-get install -y shellcheck python3
           shellcheck install.sh scripts/package.sh scripts/update.sh
+          python3 -m py_compile scripts/render-walkthrough.py test/*.py
 
   build-linux:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install build dependencies
+      - name: Install build and isolated real-env test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libpipewire-0.3-dev libpulse-dev libasound2-dev libgtk-3-dev libayatana-appindicator3-dev rpm dpkg-dev xvfb
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libgtk-3-dev libayatana-appindicator3-dev \
+            pipewire pipewire-bin wireplumber \
+            pulseaudio pulseaudio-utils alsa-utils dbus-x11 \
+            rpm dpkg-dev xvfb
       - name: Build crossfeed application
-        run: make -j$(nproc)
-      - name: Run DSP, IPC, and shutdown regression tests
-        run: make test test-rt test-routing test-cli
+        run: make -j"$(nproc)"
+      - name: Run DSP, IPC, RT, routing, CLI, and isolated E2E tests
+        run: make test test-rt test-routing test-cli test-e2e
       - name: Check GTK controls and graph in light and dark themes
         run: |
-          GTK_THEME=Adwaita xvfb-run -a make test-gui
-          GTK_THEME=Adwaita:dark xvfb-run -a make test-gui
-      - name: Run address and undefined-behavior checks
-        run: make test-sanitize
+          REQUIRE_XVFB=1 make test-gui-headless
+          REQUIRE_XVFB=1 make test-gui-sanitize
+      - name: Run address, undefined-behavior, and sanitized routing checks
+        run: |
+          make test-sanitize
+          make test-routing-sanitize
       - name: Run thread race checks
-        run: make test-tsan
-      - name: Run DSP throughput benchmark
-        run: make bench
+        run: |
+          make test-tsan
+          make test-routing-tsan
+      - name: Verify walkthrough response renderer
+        run: make preview
+      - name: Run DSP throughput benchmark and regression gate
+        run: |
+          make bench
+          make test-perf
       - name: Build Debian (.deb) and RPM (.rpm) packages
         run: |
           make deb
@@ -69,27 +84,35 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang libpipewire-0.3-dev libpulse-dev libasound2-dev libgtk-3-dev libayatana-appindicator3-dev xvfb
+          sudo apt-get install -y \
+            build-essential clang pkg-config \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libgtk-3-dev libayatana-appindicator3-dev \
+            pipewire pipewire-bin wireplumber \
+            pulseaudio pulseaudio-utils alsa-utils dbus-x11 \
+            xvfb
       - name: Build with clang
-        run: make -j$(nproc) CXX=clang++
-      - name: Run core tests with clang
-        run: make test test-rt CXX=clang++
-      - name: Run sanitizer checks with clang
+        run: make -j"$(nproc)" CXX=clang++
+      - name: Run core, RT, routing, CLI, E2E, and preview checks with clang
+        run: make test test-rt test-routing test-cli test-e2e preview CXX=clang++
+      - name: Run sanitizer and thread-race checks with clang
         run: |
-          CXX=clang++ make test-sanitize
-      - name: Check GTK controls with clang build
-        run: GTK_THEME=Adwaita xvfb-run -a make test-gui CXX=clang++
+          make test-sanitize CXX=clang++
+          make test-tsan CXX=clang++
+      - name: Check GTK controls in light and dark themes with clang
+        run: REQUIRE_XVFB=1 make test-gui-headless CXX=clang++
 
   build-void:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build and package XBPS in Void Linux container
+      - name: Build, test, and package XBPS in Void Linux container
         run: |
           docker run --rm -v "$PWD:/work" -w /work ghcr.io/void-linux/void-glibc:latest sh -c "
-            xbps-install -Suy -y bash base-devel pipewire-devel pulseaudio-devel alsa-lib-devel gtk+3-devel libayatana-appindicator-devel &&
+            xbps-install -Suy -y bash base-devel pkg-config python3 pipewire-devel pulseaudio-devel alsa-lib-devel gtk+3-devel libayatana-appindicator-devel &&
             make clean &&
             make -j\$(nproc) &&
+            make test test-rt &&
             make xbps &&
             xbps-rindex -f -a dist/*.xbps &&
             xbps-install -Suy -y -R dist crossfeed &&

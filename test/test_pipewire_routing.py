@@ -65,15 +65,36 @@ with (root / "lock").open("a") as lock:
             for p in ("out_FL", "out_FR"): emit_port("player", p, "out")
             for sink, ps in state["sinks"].items():
                 for p in ps: emit_port(sink, p, "in")  # Real device sinks consume playback ports.
+            for stream_name, ps in state.get("stream_nodes", {}).items():
+                nodes[stream_name] = len(nodes) + 300
+                dump.append({"id": nodes[stream_name], "type": "PipeWire:Interface:Node",
+                             "info": {"props": {"node.name": stream_name,
+                                                "media.class": "Stream/Output/Audio",
+                                                "application.name": stream_name}}})
+                for p, direction in ps:
+                    pid = len(ports_by_name) + 700
+                    ports_by_name[(stream_name, p)] = pid
+                    dump.append({"id": pid, "type": "PipeWire:Interface:Port",
+                                 "info": {"props": {"node.id": nodes[stream_name],
+                                                    "port.name": p,
+                                                    "port.direction": direction}}})
+            if state.get("inject_missing_ids"):
+                dump.append({"type": "PipeWire:Interface:Node",
+                             "info": {"props": {"node.name": "ghost.sink", "media.class": "Audio/Sink"}}})
+                dump.append({"type": "PipeWire:Interface:Port",
+                             "info": {"props": {"port.name": "playback_FL", "port.direction": "in"}}})
+                dump.append({"type": "PipeWire:Interface:Link",
+                             "info": {"output-node-id": -1, "input-node-id": -1}})
             for source, target in [l for l in state["links"] if l[0] in outputs and l[1] in inputs]:
                 sn, sp = source.rsplit(":", 1)
                 tn, tp = target.rsplit(":", 1)
                 dump.append({"id": len(dump) + 900, "type": "PipeWire:Interface:Link",
                              "info": {"output-node-id": nodes[sn], "output-port-id": ports_by_name[(sn, sp)],
                                       "input-node-id": nodes[tn], "input-port-id": ports_by_name[(tn, tp)]}})
+            meta_val = json.dumps({"name": state["default"]}) if state.get("string_json_meta") else {"name": state["default"]}
             dump.append({"id": 990, "type": "PipeWire:Interface:Metadata",
                          "info": {"metadata": [{"key": "default.audio.sink",
-                                                "value": {"name": state["default"]}}]}})
+                                                "value": meta_val}]}})
             if state.get("reverse_dump"):
                 dump.reverse()
             print(json.dumps(dump))
@@ -435,6 +456,24 @@ with session() as (graph, command):
     graph.write(sinks={"hdmi.tv": STEREO, "dp1": STEREO})
     ready(command, "hdmi.tv")
     assert not graph.linked("dp1")
+
+# Spa:String:JSON default.audio.sink metadata, Stream/* nodes with playback_* ports,
+# missing/negative object IDs, and physical sinks containing "crossfeed" substring.
+with session() as (graph, command):
+    SUB_DAC = "usb.crossfeed_edition.dac"
+    graph.write(
+        sinks={SPEAKER: STEREO, SUB_DAC: STEREO},
+        default=SPEAKER,
+        string_json_meta=True,
+        inject_missing_ids=True,
+        stream_nodes={"rogue.headphone": [["playback_FL", "in"], ["playback_FR", "in"]],
+                      "out.headphone": [["playback_FL", "out"], ["playback_FR", "out"]]},
+    )
+    ready(command, SPEAKER)  # String-encoded JSON default sink honored; Stream/* never becomes a route.
+    assert graph.linked(SPEAKER)
+    assert command("TARGET " + SUB_DAC)[0] == "ok"
+    ready(command, SUB_DAC)
+    assert graph.linked(SUB_DAC)
 
 # Run the actual background loop beyond the old saturated stable counter.
 # This specifically prevents a regression to polling only at stable_count % 4.

@@ -23,6 +23,7 @@ public:
 
     // First value stored under `key`, or nullptr when absent.
     const Json* find(const std::string& key) const {
+        if (type != Type::Object) return nullptr;
         for (const auto& entry : object)
             if (entry.first == key) return &entry.second;
         return nullptr;

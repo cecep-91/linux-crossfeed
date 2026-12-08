@@ -6,14 +6,31 @@
 namespace crossfeed {
 
 void CrossfeedGuiApp::add_class(GtkWidget* widget, const char* name) {
+    if (!widget || !name) return;
     gtk_style_context_add_class(gtk_widget_get_style_context(widget), name);
+}
+
+void CrossfeedGuiApp::remove_class(GtkWidget* widget, const char* name) {
+    if (!widget || !name) return;
+    gtk_style_context_remove_class(gtk_widget_get_style_context(widget), name);
 }
 
 GtkWidget* CrossfeedGuiApp::make_label(const char* text, const char* style) {
     GtkWidget* label = gtk_label_new(text);
     gtk_label_set_xalign(GTK_LABEL(label), 0);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
-    gtk_label_set_max_width_chars(GTK_LABEL(label), 60);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 64);
+    if (style) add_class(label, style);
+    return label;
+}
+
+GtkWidget* CrossfeedGuiApp::make_pill(const char* text, const char* style) {
+    GtkWidget* label = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.5f);
+    gtk_label_set_line_wrap(GTK_LABEL(label), FALSE);
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 32);
     if (style) add_class(label, style);
     return label;
 }
@@ -25,53 +42,109 @@ GtkWidget* CrossfeedGuiApp::make_card() {
 }
 
 void CrossfeedGuiApp::install_style() {
+    static bool installed = false;
+    if (installed) return;
+    GdkScreen* screen = gdk_screen_get_default();
+    if (!screen) return;
+    installed = true;
+
+    // 100% theme-derived tokens: uses only GTK3 semantic named colors
+    // (@theme_bg_color, @theme_fg_color, @theme_base_color,
+    // @theme_selected_bg_color, @borders, @success_color, @warning_color,
+    // @error_color) — zero hardcoded light-only or dark-only colors.
     static const char* css = R"CSS(
-        .crossfeed-window { background-color: @theme_bg_color; }
+        .crossfeed-window,
+        .crossfeed-window scrolledwindow,
+        .crossfeed-window viewport {
+            background-color: @theme_bg_color;
+            color: @theme_fg_color;
+        }
         .crossfeed-window .cf-card {
             background-color: @theme_base_color;
-            border: 1px solid alpha(@theme_fg_color, 0.10);
+            border: 1px solid alpha(@theme_fg_color, 0.12);
             border-radius: 16px;
-            padding: 14px 16px;
+            padding: 14px 18px;
         }
         .crossfeed-window .cf-response {
             background-image: linear-gradient(135deg, alpha(@theme_selected_bg_color, 0.08), alpha(@theme_base_color, 0));
         }
-        .crossfeed-window .cf-display { font-size: 2.1em; font-weight: 800; letter-spacing: -0.8px; }
-        .crossfeed-window .cf-title { font-size: 1.2em; font-weight: bold; }
+        .crossfeed-window .cf-display {
+            font-size: 1.95em;
+            font-weight: 800;
+            letter-spacing: -0.6px;
+        }
+        .crossfeed-window .cf-title { font-size: 1.16em; font-weight: bold; }
         .crossfeed-window .cf-heading { font-size: 0.95em; font-weight: bold; }
-        .crossfeed-window .cf-eyebrow { font-size: 0.72em; font-weight: bold; letter-spacing: 1.2px; opacity: 0.72; }
-        .crossfeed-window .cf-caption, .crossfeed-window .cf-summary { font-size: 0.85em; }
-        .crossfeed-window .cf-summary { font-family: monospace; font-feature-settings: "tnum"; opacity: 0.84; }
+        .crossfeed-window .cf-eyebrow {
+            font-size: 0.72em;
+            font-weight: bold;
+            letter-spacing: 1.1px;
+            opacity: 0.74;
+        }
+        .crossfeed-window .cf-caption,
+        .crossfeed-window .cf-summary {
+            font-size: 0.84em;
+        }
+        .crossfeed-window .cf-summary {
+            font-family: monospace;
+            font-feature-settings: "tnum";
+            opacity: 0.88;
+            padding-top: 2px;
+        }
         .crossfeed-window .cf-pill {
-            border-radius: 18px; padding: 6px 12px;
+            border-radius: 999px;
+            padding: 5px 12px;
             background-color: alpha(@theme_selected_bg_color, 0.14);
-            border: 1px solid alpha(@theme_selected_bg_color, 0.25);
-            font-size: 0.84em; font-weight: bold;
+            border: 1px solid alpha(@theme_selected_bg_color, 0.30);
+            font-size: 0.82em;
+            font-weight: bold;
         }
         .crossfeed-window .cf-pill-ok {
-            background-color: alpha(#22c55e, 0.16);
-            border-color: alpha(#22c55e, 0.40);
+            background-color: alpha(@success_color, 0.18);
+            border-color: alpha(@success_color, 0.48);
         }
         .crossfeed-window .cf-pill-warn {
-            background-color: alpha(#f59e0b, 0.18);
-            border-color: alpha(#f59e0b, 0.45);
+            background-color: alpha(@warning_color, 0.18);
+            border-color: alpha(@warning_color, 0.50);
         }
         .crossfeed-window .cf-pill-muted {
             background-color: alpha(@theme_fg_color, 0.08);
-            border-color: alpha(@theme_fg_color, 0.18);
-            opacity: 0.82;
+            border: 1px solid alpha(@theme_fg_color, 0.20);
+            font-size: 0.76em;
+            font-weight: bold;
+            padding: 3px 9px;
+            border-radius: 999px;
+            opacity: 0.86;
+        }
+        .crossfeed-window .cf-voicing-badge {
+            font-size: 0.76em;
+            font-weight: bold;
+            padding: 3px 9px;
+            border-radius: 999px;
+            background: alpha(@theme_selected_bg_color, 0.14);
+            border: 1px solid alpha(@theme_selected_bg_color, 0.32);
+            color: @theme_fg_color;
+        }
+        .crossfeed-window .cf-badge-modified {
+            font-size: 0.76em;
+            font-weight: bold;
+            padding: 3px 10px;
+            border-radius: 999px;
+            background: alpha(@warning_color, 0.20);
+            border: 1px solid alpha(@warning_color, 0.55);
+            color: @theme_fg_color;
         }
         .crossfeed-window .cf-warning-banner {
-            background-color: alpha(#f59e0b, 0.14);
-            border: 1px solid alpha(#f59e0b, 0.42);
+            background-color: alpha(@warning_color, 0.16);
+            border: 1px solid alpha(@warning_color, 0.48);
             border-radius: 10px;
             padding: 8px 12px;
             font-size: 0.88em;
             font-weight: bold;
         }
         .crossfeed-window .cf-slot-card {
-            background: alpha(@theme_fg_color, 0.025);
-            border: 1px solid alpha(@theme_fg_color, 0.09);
+            background: alpha(@theme_fg_color, 0.03);
+            border: 1px solid alpha(@theme_fg_color, 0.11);
             border-radius: 12px;
             padding: 12px;
         }
@@ -82,89 +155,176 @@ void CrossfeedGuiApp::install_style() {
             padding: 2px 7px;
             border-radius: 6px;
             background: alpha(@theme_fg_color, 0.07);
-            border: 1px solid alpha(@theme_fg_color, 0.14);
-            opacity: 0.78;
+            border: 1px solid alpha(@theme_fg_color, 0.16);
+            opacity: 0.84;
         }
-        .crossfeed-window .cf-navigation { padding: 4px; border-radius: 24px; background: alpha(@theme_fg_color, 0.06); }
+        .crossfeed-window .cf-navigation {
+            padding: 4px;
+            border-radius: 999px;
+            background: alpha(@theme_fg_color, 0.07);
+            border: 1px solid alpha(@theme_fg_color, 0.10);
+        }
         .crossfeed-window .cf-navigation button {
-            background: transparent; border: 1px solid transparent; box-shadow: none;
-            min-width: 0; min-height: 0; border-radius: 20px; padding: 7px 14px; color: @theme_fg_color;
-            transition: background-color 180ms ease;
+            background: transparent;
+            border: 1px solid transparent;
+            box-shadow: none;
+            text-shadow: none;
+            -gtk-icon-shadow: none;
+            min-width: 0;
+            min-height: 0;
+            border-radius: 999px;
+            padding: 6px 16px;
+            color: @theme_fg_color;
+            transition: background-color 160ms ease, border-color 160ms ease;
         }
-        .crossfeed-window .cf-navigation button:hover { background: alpha(@theme_selected_bg_color, 0.12); }
+        .crossfeed-window .cf-navigation button:hover {
+            background: alpha(@theme_selected_bg_color, 0.12);
+        }
+        .crossfeed-window .cf-navigation button:focus {
+            border-color: @theme_selected_bg_color;
+        }
         .crossfeed-window .cf-navigation button:checked {
-            background: @theme_base_color; border-color: alpha(@theme_fg_color, 0.14);
-            box-shadow: 0 2px 4px alpha(black, 0.10); font-weight: bold;
+            background: @theme_base_color;
+            border-color: alpha(@theme_fg_color, 0.18);
+            font-weight: bold;
         }
         .crossfeed-window .cf-presets button {
-            padding: 13px 14px; border-radius: 12px; color: @theme_fg_color;
-            background: alpha(@theme_fg_color, 0.025); border: 1px solid alpha(@theme_fg_color, 0.12);
-            box-shadow: none; transition: background-color 150ms ease, border-color 150ms ease;
-        }
-        .crossfeed-window .cf-presets button:hover, .crossfeed-window .cf-presets button:focus {
-            background: alpha(@theme_selected_bg_color, 0.10); border: 1.5px dashed @theme_selected_bg_color;
-        }
-        .crossfeed-window .cf-presets button.cf-selected {
-            background: alpha(@theme_selected_bg_color, 0.18); border: 2px solid @theme_selected_bg_color;
-            box-shadow: inset 4px 0 @theme_selected_bg_color;
-        }
-        .crossfeed-window .cf-presets button.cf-selected:hover, .crossfeed-window .cf-presets button.cf-selected:focus {
-            background: alpha(@theme_selected_bg_color, 0.24); border: 2px solid @theme_selected_bg_color;
-            box-shadow: inset 4px 0 @theme_selected_bg_color;
-        }
-        .crossfeed-window .cf-reset { border-radius: 50%; padding: 10px; }
-        .crossfeed-window .cf-tile {
+            padding: 12px 14px;
+            border-radius: 12px;
+            color: @theme_fg_color;
             background: alpha(@theme_fg_color, 0.025);
-            border: 1px solid alpha(@theme_fg_color, 0.09);
-            border-radius: 12px; padding: 12px 14px;
+            border: 1px solid alpha(@theme_fg_color, 0.13);
+            box-shadow: none;
+            text-shadow: none;
+            -gtk-icon-shadow: none;
             transition: background-color 150ms ease, border-color 150ms ease;
         }
-        .crossfeed-window .cf-tile:hover { border-color: alpha(@theme_selected_bg_color, 0.65); background: alpha(@theme_selected_bg_color, 0.04); }
-        .crossfeed-window .cf-tile-title { font-size: 0.9em; font-weight: bold; }
-        .crossfeed-window .cf-tile-badge { font-size: 0.8em; opacity: 0.72; }
-        .crossfeed-window .cf-control-hint { font-size: 0.83em; opacity: 0.70; }
+        .crossfeed-window .cf-presets button:hover,
+        .crossfeed-window .cf-presets button:focus {
+            background: alpha(@theme_selected_bg_color, 0.11);
+            border: 1.5px dashed @theme_selected_bg_color;
+        }
+        .crossfeed-window .cf-presets button.cf-selected {
+            background: alpha(@theme_selected_bg_color, 0.18);
+            border: 2px solid @theme_selected_bg_color;
+            box-shadow: inset 4px 0 @theme_selected_bg_color;
+        }
+        .crossfeed-window .cf-presets button.cf-selected:hover,
+        .crossfeed-window .cf-presets button.cf-selected:focus {
+            background: alpha(@theme_selected_bg_color, 0.24);
+            border: 2px solid @theme_selected_bg_color;
+            box-shadow: inset 4px 0 @theme_selected_bg_color;
+        }
+        .crossfeed-window .cf-reset {
+            border-radius: 999px;
+            padding: 8px;
+            min-width: 34px;
+            min-height: 34px;
+        }
+        .crossfeed-window .cf-reset:focus {
+            border-color: @theme_selected_bg_color;
+        }
+        .crossfeed-window .cf-tile {
+            background: alpha(@theme_fg_color, 0.03);
+            border: 1px solid alpha(@theme_fg_color, 0.11);
+            border-radius: 12px;
+            padding: 12px 14px;
+            transition: background-color 150ms ease, border-color 150ms ease;
+        }
+        .crossfeed-window .cf-tile:hover {
+            border-color: alpha(@theme_selected_bg_color, 0.60);
+            background: alpha(@theme_selected_bg_color, 0.04);
+        }
+        .crossfeed-window .cf-tile-title { font-size: 0.92em; font-weight: bold; }
+        .crossfeed-window .cf-tile-badge {
+            font-family: monospace;
+            font-size: 0.78em;
+            font-weight: bold;
+            padding: 2px 7px;
+            border-radius: 6px;
+            background: alpha(@theme_fg_color, 0.07);
+            border: 1px solid alpha(@theme_fg_color, 0.13);
+            opacity: 0.86;
+        }
+        .crossfeed-window .cf-control-hint { font-size: 0.82em; opacity: 0.76; }
         .crossfeed-window .cf-step-btn {
-            min-width: 30px; min-height: 30px; padding: 0;
-            border-radius: 50%; font-size: 1.1em; font-weight: bold;
-            background: alpha(@theme_fg_color, 0.05); border: 1px solid alpha(@theme_fg_color, 0.14);
-            color: @theme_fg_color; box-shadow: none;
+            min-width: 30px;
+            min-height: 30px;
+            padding: 0;
+            border-radius: 999px;
+            font-size: 1.08em;
+            font-weight: bold;
+            background: alpha(@theme_fg_color, 0.06);
+            border: 1px solid alpha(@theme_fg_color, 0.16);
+            color: @theme_fg_color;
+            box-shadow: none;
+            text-shadow: none;
             transition: background-color 140ms ease, border-color 140ms ease;
         }
-        .crossfeed-window .cf-step-btn:hover { background: alpha(@theme_selected_bg_color, 0.20); border-color: @theme_selected_bg_color; }
+        .crossfeed-window .cf-step-btn:hover,
+        .crossfeed-window .cf-step-btn:focus {
+            background: alpha(@theme_selected_bg_color, 0.20);
+            border-color: @theme_selected_bg_color;
+        }
         .crossfeed-window .cf-tile-spin {
-            min-width: 40px; font-size: 1.50em; font-weight: bold;
-            font-feature-settings: "tnum";
-            border-radius: 8px; background: transparent; border: 1px solid transparent;
-            padding: 2px 3px; color: @theme_fg_color; box-shadow: none;
-        }
-        .crossfeed-window .cf-tile-spin:focus { border-color: @theme_selected_bg_color; background: alpha(@theme_selected_bg_color, 0.08); }
-        .crossfeed-window .cf-tile-hero .cf-tile-spin { font-size: 1.62em; }
-        .crossfeed-window .cf-tile-spin button {
-            min-width: 0; min-height: 0; padding: 0; margin: 0; border: none;
-            background: transparent; box-shadow: none; opacity: 0; color: transparent;
-            font-size: 0; -gtk-icon-source: none;
-        }
-        .crossfeed-window .cf-tile-scale { margin: 5px 0; }
-        .crossfeed-window .cf-tile-scale trough { min-height: 5px; border-radius: 4px; background: alpha(@theme_fg_color, 0.14); }
-        .crossfeed-window .cf-tile-scale highlight { min-height: 5px; border-radius: 4px; background: @theme_selected_bg_color; }
-        .crossfeed-window .cf-tile-scale slider {
-            min-width: 16px; min-height: 16px; margin: -6px 0; border-radius: 50%;
-            background: @theme_base_color; border: 2px solid @theme_selected_bg_color;
-            box-shadow: 0 1px 3px alpha(black, 0.20);
-        }
-        .crossfeed-window .cf-voicing-badge {
-            font-size: 0.72em;
+            min-width: 48px;
+            font-size: 1.48em;
             font-weight: bold;
-            padding: 2px 8px;
-            border-radius: 10px;
-            background: alpha(@theme_selected_bg_color, 0.16);
-            border: 1px solid alpha(@theme_selected_bg_color, 0.30);
+            font-feature-settings: "tnum";
+            border-radius: 8px;
+            background: transparent;
+            border: 1px solid transparent;
+            padding: 2px 4px;
             color: @theme_fg_color;
-            opacity: 0.92;
+            box-shadow: none;
+        }
+        .crossfeed-window .cf-tile-spin:hover {
+            border-color: alpha(@theme_fg_color, 0.16);
+        }
+        .crossfeed-window .cf-tile-spin:focus {
+            border-color: @theme_selected_bg_color;
+            background: alpha(@theme_selected_bg_color, 0.09);
+        }
+        .crossfeed-window .cf-tile-hero .cf-tile-spin { font-size: 1.58em; }
+        .crossfeed-window .cf-tile-spin button {
+            min-width: 0;
+            min-height: 0;
+            padding: 0;
+            margin: 0;
+            border: none;
+            background: transparent;
+            box-shadow: none;
+            opacity: 0;
+            color: transparent;
+            font-size: 0;
+            -gtk-icon-source: none;
+        }
+        .crossfeed-window .cf-tile-scale { margin: 4px 0 2px 0; }
+        .crossfeed-window .cf-tile-scale trough {
+            min-height: 6px;
+            border-radius: 4px;
+            background: alpha(@theme_fg_color, 0.15);
+        }
+        .crossfeed-window .cf-tile-scale highlight {
+            min-height: 6px;
+            border-radius: 4px;
+            background: @theme_selected_bg_color;
+        }
+        .crossfeed-window .cf-tile-scale slider {
+            min-width: 16px;
+            min-height: 16px;
+            margin: -6px 0;
+            border-radius: 50%;
+            background: @theme_base_color;
+            border: 2px solid @theme_selected_bg_color;
+            box-shadow: 0 1px 2px alpha(@borders, 0.35);
+        }
+        .crossfeed-window .cf-tile-scale:focus slider {
+            box-shadow: 0 0 0 3px alpha(@theme_selected_bg_color, 0.30);
         }
         .crossfeed-window .cf-guide-card {
-            background: alpha(@theme_fg_color, 0.025);
-            border: 1px solid alpha(@theme_fg_color, 0.08);
+            background: alpha(@theme_fg_color, 0.03);
+            border: 1px solid alpha(@theme_fg_color, 0.10);
             border-radius: 12px;
             padding: 12px 14px;
             margin-top: 6px;
@@ -177,7 +337,8 @@ void CrossfeedGuiApp::install_style() {
     )CSS";
     GtkCssProvider* provider = gtk_css_provider_new();
     gtk_css_provider_load_from_data(provider, css, -1, nullptr);
-    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    gtk_style_context_add_provider_for_screen(
+        screen, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(provider);
 }
 
@@ -225,13 +386,10 @@ gboolean CrossfeedGuiApp::on_slider_scroll_event(GtkWidget* /*widget*/, GdkEvent
     }
 
     if (delta != 0.0) {
-        double val = gtk_adjustment_get_value(vadj) + delta;
-        double lower = gtk_adjustment_get_lower(vadj);
-        double page_size = gtk_adjustment_get_page_size(vadj);
-        double upper = gtk_adjustment_get_upper(vadj) - page_size;
-        if (upper < lower) upper = lower;
-        if (val < lower) val = lower;
-        if (val > upper) val = upper;
+        const double lower = gtk_adjustment_get_lower(vadj);
+        const double page_size = gtk_adjustment_get_page_size(vadj);
+        const double upper = std::max(lower, gtk_adjustment_get_upper(vadj) - page_size);
+        const double val = std::clamp(gtk_adjustment_get_value(vadj) + delta, lower, upper);
         gtk_adjustment_set_value(vadj, val);
     }
 
@@ -288,8 +446,7 @@ void CrossfeedGuiApp::on_output_menu_device_activate(GtkMenuItem* item, gpointer
 }
 
 void CrossfeedGuiApp::on_output_menu_select(GtkMenuItem*, gpointer data) {
-    auto* app = static_cast<CrossfeedGuiApp*>(data);
-    app->populate_output_menu();
+    static_cast<CrossfeedGuiApp*>(data)->populate_output_menu();
 }
 
 void CrossfeedGuiApp::populate_output_menu() {
@@ -331,7 +488,7 @@ void CrossfeedGuiApp::populate_output_menu() {
             }
         }
 
-        std::string auto_label = (state.requested_target == "auto") ? "✓ Auto" : "Auto";
+        const std::string auto_label = (state.requested_target == "auto") ? "✓ Auto" : "Auto";
         GtkWidget* it_auto = gtk_menu_item_new_with_label(auto_label.c_str());
         gtk_widget_set_tooltip_text(it_auto, "Automatically follows output changes and returns to a reconnected DAC.");
         g_signal_connect(it_auto, "activate", G_CALLBACK(on_output_menu_auto_activate), this);
@@ -381,6 +538,7 @@ void CrossfeedGuiApp::populate_apps_menu() {
         IpcClient::send_command(Config::get_socket_path(), "APPS", r);
         return r;
     }, [this](const std::string& response) {
+        if (!apps_menu) return;
         protocol::Json doc;
         if (!protocol::parse(response, doc) || doc.type != protocol::Json::Type::Object) return;
         const protocol::Json* apps = doc.find("apps");
@@ -476,7 +634,7 @@ gboolean CrossfeedGuiApp::on_window_key_press(GtkWidget* /*widget*/, GdkEventKey
     if (!app) return GDK_EVENT_PROPAGATE;
 
     GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(app->window));
-    guint state = event->state & gtk_accelerator_get_default_mod_mask();
+    const guint state = event->state & gtk_accelerator_get_default_mod_mask();
 
     if (event->keyval == GDK_KEY_Escape && state == 0) {
         if (app->preview_mode) on_app_quit(nullptr, app);
@@ -506,11 +664,29 @@ gboolean CrossfeedGuiApp::on_window_key_press(GtkWidget* /*widget*/, GdkEventKey
         return GDK_EVENT_STOP;
     }
 
+    if ((state & GDK_MOD1_MASK) && app->tuning_stack) {
+        if (event->keyval == GDK_KEY_1) {
+            gtk_stack_set_visible_child_name(GTK_STACK(app->tuning_stack), "tune");
+            return GDK_EVENT_STOP;
+        }
+        if (event->keyval == GDK_KEY_2) {
+            gtk_stack_set_visible_child_name(GTK_STACK(app->tuning_stack), "presets");
+            return GDK_EVENT_STOP;
+        }
+        if (event->keyval == GDK_KEY_3) {
+            gtk_stack_set_visible_child_name(GTK_STACK(app->tuning_stack), "saved");
+            return GDK_EVENT_STOP;
+        }
+    }
+
     constexpr size_t preset_count = sizeof(g_presets) / sizeof(g_presets[0]);
     if ((state & GDK_CONTROL_MASK) && event->keyval >= GDK_KEY_1 && event->keyval < GDK_KEY_1 + preset_count) {
-        size_t idx = event->keyval - GDK_KEY_1;
+        const size_t idx = event->keyval - GDK_KEY_1;
         const auto& p = g_presets[idx];
-        bool en = app->master_switch ? gtk_switch_get_active(GTK_SWITCH(app->master_switch)) : app->state.enabled;
+        app->has_active_user_preset_ = false;
+        app->active_user_preset_name_.clear();
+        app->base_preset_name_ = p.name;
+        const bool en = app->master_switch ? gtk_switch_get_active(GTK_SWITCH(app->master_switch)) : app->state.enabled;
         app->apply_params(en, p.level_db, p.freq_hz, p.delay_us);
         return GDK_EVENT_STOP;
     }
@@ -529,24 +705,26 @@ GtkWidget* CrossfeedGuiApp::add_studio_tile(const char* title, const char* descr
     GtkWidget* title_label = make_label(title, "cf-tile-title");
     gtk_box_pack_start(GTK_BOX(header_row), title_label, TRUE, TRUE, 0);
 
-    GtkWidget* badge = make_label(unit, "cf-tile-badge");
+    GtkWidget* badge = make_pill(unit, "cf-tile-badge");
     gtk_box_pack_end(GTK_BOX(header_row), badge, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(tile), header_row, FALSE, FALSE, 0);
 
-    std::string tip = std::string(title) + ": " + description +
+    const std::string tip = std::string(title) + ": " + description +
+                      "\n• Range: " + format_step(lower, digits) + " to " + format_step(upper, digits) + " " + unit +
                       "\n• Click the number to type an exact value" +
-                      "\n• Click − / + to step by " + format_step(step, digits) + " " + unit +
-                      "\n• Double-click slider to reset (default: " + format_step(initial, digits) + " " + unit + ")";
+                      "\n• Click − / + to fine-step by " + format_step(step, digits) + " " + unit +
+                      "\n• Double-click slider to reset (" + format_step(initial, digits) + " " + unit + ")";
     gtk_widget_set_tooltip_text(tile, tip.c_str());
 
     adj = gtk_adjustment_new(initial, lower, upper, step, step * 5, 0);
     spin = gtk_spin_button_new(adj, step, digits);
     gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), TRUE);
     gtk_spin_button_set_update_policy(GTK_SPIN_BUTTON(spin), GTK_UPDATE_IF_VALID);
-    gtk_entry_set_alignment(GTK_ENTRY(spin), 0.5);
-    gtk_entry_set_width_chars(GTK_ENTRY(spin), 4);
-    gtk_entry_set_max_width_chars(GTK_ENTRY(spin), 5);
-    atk_object_set_name(gtk_widget_get_accessible(spin), title);
+    gtk_entry_set_alignment(GTK_ENTRY(spin), 0.5f);
+    gtk_entry_set_width_chars(GTK_ENTRY(spin), 5);
+    gtk_entry_set_max_width_chars(GTK_ENTRY(spin), 6);
+    const std::string spin_a11y = std::string(title) + " (" + unit + ")";
+    atk_object_set_name(gtk_widget_get_accessible(spin), spin_a11y.c_str());
     add_class(spin, "cf-tile-spin");
 
     g_signal_connect(spin, "focus-in-event", G_CALLBACK(+[](GtkWidget* w, GdkEventFocus*, gpointer) -> gboolean {
@@ -554,28 +732,32 @@ GtkWidget* CrossfeedGuiApp::add_studio_tile(const char* title, const char* descr
         return GDK_EVENT_PROPAGATE;
     }), nullptr);
 
-    GtkWidget* editor_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* editor_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_set_halign(editor_row, GTK_ALIGN_CENTER);
 
     GtkWidget* btn_minus = gtk_button_new_with_label("−");
     add_class(btn_minus, "cf-step-btn");
-    gtk_widget_set_tooltip_text(btn_minus, "Decrease value (step)");
+    const std::string dec_label = std::string("Decrease ") + title + " by " + format_step(step, digits) + " " + unit;
+    gtk_widget_set_tooltip_text(btn_minus, dec_label.c_str());
+    atk_object_set_name(gtk_widget_get_accessible(btn_minus), dec_label.c_str());
     g_signal_connect(btn_minus, "clicked", G_CALLBACK(+[](GtkButton*, gpointer user_data) {
         auto* a = static_cast<GtkAdjustment*>(user_data);
-        double cur = gtk_adjustment_get_value(a);
-        double s = gtk_adjustment_get_step_increment(a);
-        double l = gtk_adjustment_get_lower(a);
+        const double cur = gtk_adjustment_get_value(a);
+        const double s = gtk_adjustment_get_step_increment(a);
+        const double l = gtk_adjustment_get_lower(a);
         gtk_adjustment_set_value(a, std::max(l, cur - s));
     }), adj);
 
     GtkWidget* btn_plus = gtk_button_new_with_label("+");
     add_class(btn_plus, "cf-step-btn");
-    gtk_widget_set_tooltip_text(btn_plus, "Increase value (step)");
+    const std::string inc_label = std::string("Increase ") + title + " by " + format_step(step, digits) + " " + unit;
+    gtk_widget_set_tooltip_text(btn_plus, inc_label.c_str());
+    atk_object_set_name(gtk_widget_get_accessible(btn_plus), inc_label.c_str());
     g_signal_connect(btn_plus, "clicked", G_CALLBACK(+[](GtkButton*, gpointer user_data) {
         auto* a = static_cast<GtkAdjustment*>(user_data);
-        double cur = gtk_adjustment_get_value(a);
-        double s = gtk_adjustment_get_step_increment(a);
-        double u = gtk_adjustment_get_upper(a);
+        const double cur = gtk_adjustment_get_value(a);
+        const double s = gtk_adjustment_get_step_increment(a);
+        const double u = gtk_adjustment_get_upper(a);
         gtk_adjustment_set_value(a, std::min(u, cur + s));
     }), adj);
 
@@ -587,17 +769,18 @@ GtkWidget* CrossfeedGuiApp::add_studio_tile(const char* title, const char* descr
     scale = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, adj);
     gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
     gtk_scale_set_digits(GTK_SCALE(scale), digits);
-    atk_object_set_name(gtk_widget_get_accessible(scale), title);
+    gtk_scale_add_mark(GTK_SCALE(scale), initial, GTK_POS_BOTTOM, nullptr);
+    atk_object_set_name(gtk_widget_get_accessible(scale), spin_a11y.c_str());
     add_class(scale, "cf-tile-scale");
 
-    setup_scale_double_click_reset(scale, adj, initial);
+    setup_scale_double_click_reset(scale, adj, static_cast<float>(initial));
     protect_from_accidental_scroll(scale, scrolled_window);
     protect_from_accidental_scroll(spin, scrolled_window);
     protect_from_accidental_scroll(tile, scrolled_window);
 
     gtk_box_pack_start(GTK_BOX(tile), scale, FALSE, FALSE, 0);
     GtkWidget* hint = make_label(description, "cf-control-hint");
-    gtk_label_set_max_width_chars(GTK_LABEL(hint), 22);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 34);
     gtk_box_pack_start(GTK_BOX(tile), hint, FALSE, FALSE, 0);
 
     g_signal_connect(adj, "value-changed", G_CALLBACK(on_any_slider_changed), this);
@@ -609,25 +792,28 @@ GtkWidget* CrossfeedGuiApp::add_control(const char* title, const char* descripti
                                         GtkAdjustment*& adj, GtkWidget*& scale, GtkWidget*& spin) {
     GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     add_class(box, "cf-control");
-    gtk_widget_set_size_request(box, 275, -1);
+    gtk_widget_set_hexpand(box, TRUE);
     GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget* label = make_label(title, "cf-heading");
     gtk_box_pack_start(GTK_BOX(row), label, TRUE, TRUE, 0);
     adj = gtk_adjustment_new(initial, lower, upper, step, step * 5, 0);
     spin = gtk_spin_button_new(adj, step, digits);
     gtk_entry_set_width_chars(GTK_ENTRY(spin), 5);
-    atk_object_set_name(gtk_widget_get_accessible(spin), title);
-    gtk_box_pack_end(GTK_BOX(row), make_label(unit, "dim-label"), FALSE, FALSE, 0);
+    const std::string a11y = std::string(title) + " (" + unit + ")";
+    atk_object_set_name(gtk_widget_get_accessible(spin), a11y.c_str());
+    gtk_box_pack_end(GTK_BOX(row), make_pill(unit, "cf-tile-badge"), FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(row), spin, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), make_label(description, "dim-label"), FALSE, FALSE, 0);
     scale = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, adj);
     gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
     gtk_scale_set_digits(GTK_SCALE(scale), digits);
-    atk_object_set_name(gtk_widget_get_accessible(scale), title);
-    std::string tip = std::string(description) + " Double-click the slider to reset.";
+    gtk_scale_add_mark(GTK_SCALE(scale), initial, GTK_POS_BOTTOM, nullptr);
+    atk_object_set_name(gtk_widget_get_accessible(scale), a11y.c_str());
+    add_class(scale, "cf-tile-scale");
+    const std::string tip = std::string(description) + " Double-click the slider to reset.";
     gtk_widget_set_tooltip_text(scale, tip.c_str());
-    setup_scale_double_click_reset(scale, adj, initial);
+    setup_scale_double_click_reset(scale, adj, static_cast<float>(initial));
     protect_from_accidental_scroll(scale, scrolled_window);
     protect_from_accidental_scroll(spin, scrolled_window);
     gtk_box_pack_start(GTK_BOX(box), scale, FALSE, FALSE, 0);
@@ -663,7 +849,8 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     menu_button = gtk_menu_button_new();
     GtkWidget* menu_icon = gtk_image_new_from_icon_name("open-menu-symbolic", GTK_ICON_SIZE_BUTTON);
     gtk_button_set_image(GTK_BUTTON(menu_button), menu_icon);
-    gtk_widget_set_tooltip_text(menu_button, "Menu");
+    gtk_widget_set_tooltip_text(menu_button, "Main menu");
+    atk_object_set_name(gtk_widget_get_accessible(menu_button), "Main menu");
 
     GtkWidget* app_menu = gtk_menu_new();
 
@@ -714,7 +901,8 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     }), this);
     gtk_menu_shell_append(GTK_MENU_SHELL(app_menu), autostart_check);
 
-    comparison_menu_item = gtk_check_menu_item_new_with_label("A/B Audition Tools");
+    // AGENTS.md invariant: hidden by default behind Menu -> Show comparison tools.
+    comparison_menu_item = gtk_check_menu_item_new_with_label("Show comparison tools");
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(comparison_menu_item), show_comparison);
     g_signal_connect(comparison_menu_item, "toggled", G_CALLBACK(+[](GtkCheckMenuItem* item, gpointer data) {
         auto* app = static_cast<CrossfeedGuiApp*>(data);
@@ -750,7 +938,8 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     master_switch = gtk_switch_new();
     gtk_widget_set_valign(master_switch, GTK_ALIGN_CENTER);
     gtk_widget_set_halign(master_switch, GTK_ALIGN_CENTER);
-    gtk_widget_set_tooltip_text(master_switch, "Enable crossfeed or hear the original audio (Ctrl+B). Shared output volume still applies.");
+    gtk_widget_set_tooltip_text(master_switch,
+        "Enable crossfeed or hear the original audio (Ctrl+B). Shared output volume still applies.");
     g_signal_connect(master_switch, "state-set", G_CALLBACK(on_switch_state_set), this);
     g_signal_connect(master_switch, "notify::active", G_CALLBACK(on_switch_changed), this);
     atk_object_set_name(gtk_widget_get_accessible(master_switch), "Enable crossfeed");
@@ -766,14 +955,15 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
 
     scrolled_window = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    controls_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(controls_box), 20);
+    controls_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(controls_box), 16);
     gtk_container_add(GTK_CONTAINER(scrolled_window), controls_box);
 
     // Non-disruptive binary reload banner (shown only if binary changes on disk)
     update_banner_ = make_card();
     GtkWidget* banner_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    gtk_box_pack_start(GTK_BOX(banner_row), make_label("Crossfeed was updated on disk. Restart to run the new version.", "cf-heading"), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(banner_row),
+        make_label("Crossfeed was updated on disk. Restart to run the new version.", "cf-heading"), TRUE, TRUE, 0);
     GtkWidget* restart_now = gtk_button_new_with_label("Restart Now");
     add_class(restart_now, "suggested-action");
     g_signal_connect(restart_now, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
@@ -795,32 +985,39 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     // 1. Presets Tab
     GtkWidget* presets = make_card();
     gtk_box_pack_start(GTK_BOX(presets), make_label("Find your starting point", "cf-title"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(presets), make_label("Hover or focus to preview the curve. Choose a preset to apply it.", "dim-label"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(presets),
+        make_label("Hover or focus a card to overlay its transfer curve. Select a preset to apply it.", "dim-label"),
+        FALSE, FALSE, 0);
     GtkWidget* preset_grid = responsive_grid(3);
     add_class(preset_grid, "cf-presets");
-    const char* characters[] = {"Natural · relaxed", "Classic · balanced", "Blended · intimate", "Wide · spacious", "Near-field · focused", "Diffuse · IEM"};
+    const char* characters[] = {
+        "Natural · relaxed", "Classic · balanced", "Blended · intimate",
+        "Wide · spacious", "Near-field · focused", "Diffuse · IEM"
+    };
     for (size_t i = 0; i < (sizeof(g_presets) / sizeof(g_presets[0])); ++i) {
         const auto& preset = g_presets[i];
         GtkWidget* button = gtk_button_new();
         GtkWidget* contents = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         GtkWidget* eyebrow_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         gtk_box_pack_start(GTK_BOX(eyebrow_row), make_label(characters[i], "cf-eyebrow"), TRUE, TRUE, 0);
-        GtkWidget* kbd = make_label(("Ctrl+" + std::to_string(i + 1)).c_str(), "cf-kbd");
+        GtkWidget* kbd = make_pill(("Ctrl+" + std::to_string(i + 1)).c_str(), "cf-kbd");
         gtk_box_pack_end(GTK_BOX(eyebrow_row), kbd, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(contents), eyebrow_row, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(contents), make_label(preset.name, "cf-title"), FALSE, FALSE, 0);
         std::ostringstream values;
         values.imbue(std::locale::classic());
-        values << preset.level_db << "\xC2\xA0" "dB · " << preset.freq_hz << "\xC2\xA0Hz";
+        values << std::fixed << std::setprecision(1) << preset.level_db << "\xC2\xA0" "dB · "
+               << std::setprecision(0) << preset.freq_hz << "\xC2\xA0Hz";
         if (preset.delay_us > 0.5f) {
             values << " · +" << preset.delay_us << "\xC2\xA0µs";
         }
         gtk_box_pack_start(GTK_BOX(contents), make_label(values.str().c_str(), "cf-caption"), FALSE, FALSE, 0);
         gtk_container_add(GTK_CONTAINER(button), contents);
-        std::string tip = std::string(preset.description) + "\nApply: Ctrl+" + std::to_string(i + 1);
+        const std::string tip = std::string(preset.description) + "\nApply: Ctrl+" + std::to_string(i + 1);
         gtk_widget_set_tooltip_text(button, tip.c_str());
         atk_object_set_name(gtk_widget_get_accessible(button), preset.name);
         g_object_set_data(G_OBJECT(button), "cf-preset", const_cast<CrossfeedPreset*>(&preset));
+        g_object_set_data(G_OBJECT(button), "cf-app", this);
         gtk_widget_add_events(button, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
         g_signal_connect(button, "enter-notify-event", G_CALLBACK(on_preset_enter), this);
         g_signal_connect(button, "leave-notify-event", G_CALLBACK(on_preset_leave), this);
@@ -836,24 +1033,29 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     // 2. Saved Library Tab
     GtkWidget* library = make_card();
     gtk_box_pack_start(GTK_BOX(library), make_label("Your own collection", "cf-title"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(library), make_label("Keep a sound you love. Recall it whenever you like.", "dim-label"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(library),
+        make_label("Keep a sound you love. Recall or share it whenever you like.", "dim-label"),
+        FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(library), build_library(), FALSE, FALSE, 0);
     gtk_stack_add_titled(GTK_STACK(tuning_stack), library, "saved", "Saved");
 
     // 3. Tune Tab (Blend, Crossover, Extra Delay)
     GtkWidget* dsp_card = make_card();
-    gtk_box_pack_start(GTK_BOX(dsp_card), make_label("Make it yours", "cf-title"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(dsp_card), make_label("Complementary 1st-order crossfeed keeps centered vocals flat while blending lows between ears.", "dim-label"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dsp_card), make_label("Shape the soundstage", "cf-title"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dsp_card),
+        make_label("Complementary 1st-order crossfeed keeps centered vocals flat at 0.0 dB while blending low frequencies naturally between ears.",
+                   "dim-label"),
+        FALSE, FALSE, 0);
 
     GtkWidget* primary_box = responsive_grid(3);
-    gtk_widget_set_margin_top(primary_box, 4);
+    gtk_widget_set_margin_top(primary_box, 2);
     gtk_widget_set_margin_bottom(primary_box, 2);
 
     GtkWidget* k_blend = add_studio_tile("Crossfeed blend", "Low-band L/R separation", "dB",
         DEFAULT_LEVEL_DB, MIN_LEVEL_DB, MAX_LEVEL_DB, 0.5, 1, level_adj, level_scale, level_spin, true);
     GtkWidget* k_freq = add_studio_tile("Crossover", "Head-shadow cutoff frequency", "Hz",
         DEFAULT_FREQ_HZ, MIN_FREQ_HZ, MAX_FREQ_HZ, 10, 0, freq_adj, freq_scale, freq_spin, true);
-    GtkWidget* k_delay = add_studio_tile("Extra delay", "Optional extra time shift", "µs",
+    GtkWidget* k_delay = add_studio_tile("Extra delay", "Optional cross-ear time shift", "µs",
         DEFAULT_DELAY_US, MIN_DELAY_US, MAX_DELAY_US, 10, 0, delay_adj, delay_scale, delay_spin, true);
     gtk_container_add(GTK_CONTAINER(primary_box), k_blend);
     gtk_container_add(GTK_CONTAINER(primary_box), k_freq);
@@ -866,16 +1068,19 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     add_class(guide_card, "cf-guide-card");
     GtkWidget* guide_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(guide_header), make_label("Acoustic Principles & Tuning Guide", "cf-heading"), TRUE, TRUE, 0);
-    GtkWidget* guide_badge = make_label("Psychoacoustics", "cf-voicing-badge");
+    GtkWidget* guide_badge = make_pill("Psychoacoustics", "cf-voicing-badge");
     gtk_box_pack_end(GTK_BOX(guide_header), guide_badge, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(guide_card), guide_header, FALSE, FALSE, 0);
 
-    GtkWidget* row_cross = make_label("• Crossover (Hz): Sets where head shadowing begins (~650–700 Hz for human head width) and naturally sets ~255–345 µs of low-frequency ITD.", "cf-guide-row");
-    gtk_label_set_max_width_chars(GTK_LABEL(row_cross), 58);
-    GtkWidget* row_blend = make_label("• Blend (dB): Exact low-frequency separation (−9.5 dB is natural, −4.5 dB is intimate). Centered mono stays at 0.0 dB across the band.", "cf-guide-row");
-    gtk_label_set_max_width_chars(GTK_LABEL(row_blend), 58);
-    GtkWidget* row_delay = make_label("• Extra delay (µs): Keep at 0 µs for pure 1st-order crossfeed, or add ~50–100 µs when using high crossovers like Linkwitz (1200 Hz).", "cf-guide-row");
-    gtk_label_set_max_width_chars(GTK_LABEL(row_delay), 58);
+    GtkWidget* row_cross = make_label(
+        "• Crossover (Hz): Sets where head shadowing begins (~650–700 Hz for human head width) and naturally produces ~255–345 µs of low-frequency ITD.",
+        "cf-guide-row");
+    GtkWidget* row_blend = make_label(
+        "• Blend (dB): Exact low-frequency separation (−9.5 dB is natural, −4.5 dB is intimate). Centered mono stays at 0.0 dB across the band.",
+        "cf-guide-row");
+    GtkWidget* row_delay = make_label(
+        "• Extra delay (µs): Keep at 0 µs for pure 1st-order flat-mono crossfeed, or add ~50–100 µs when using high crossovers like Linkwitz (1200 Hz).",
+        "cf-guide-row");
     gtk_box_pack_start(GTK_BOX(guide_card), row_cross, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(guide_card), row_blend, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(guide_card), row_delay, FALSE, FALSE, 0);
@@ -893,32 +1098,69 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
         app->update_response();
     }), this);
 
-    // Frequency Response Card
+    // Frequency Response & Voicing Identity Card
     GtkWidget* graph_card = make_card();
     add_class(graph_card, "cf-response");
-    GtkWidget* graph_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget* identity = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_box_pack_start(GTK_BOX(identity), make_label("HEADPHONE LISTENING / CROSSFEED", "cf-eyebrow"), FALSE, FALSE, 0);
-    preset_val_label = make_label("", "cf-display");
-    gtk_box_pack_start(GTK_BOX(identity), preset_val_label, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(graph_header), identity, TRUE, TRUE, 0);
-    GtkWidget* reset = gtk_button_new_from_icon_name("edit-undo-symbolic", GTK_ICON_SIZE_BUTTON);
-    add_class(reset, "cf-reset");
-    gtk_widget_set_valign(reset, GTK_ALIGN_CENTER);
-    atk_object_set_name(gtk_widget_get_accessible(reset), "Reset all settings");
-    gtk_widget_set_tooltip_text(reset, "Reset all settings (Ctrl+R)");
-    g_signal_connect(reset, "clicked", G_CALLBACK(on_reset_defaults_clicked), this);
-    gtk_box_pack_end(GTK_BOX(graph_header), reset, FALSE, FALSE, 0);
-    response_caption = make_label("Calculated · 48 kHz", "dim-label");
-    add_class(response_caption, "cf-caption");
 
+    GtkWidget* graph_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget* identity = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_box_pack_start(GTK_BOX(identity),
+        make_label("HEADPHONE CROSSFEED · STEADY-STATE TRANSFER", "cf-eyebrow"), FALSE, FALSE, 0);
+
+    preset_val_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(preset_val_label), 0.0f);
+    gtk_label_set_line_wrap(GTK_LABEL(preset_val_label), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(preset_val_label), PANGO_ELLIPSIZE_END);
+    add_class(preset_val_label, "cf-display");
+    gtk_box_pack_start(GTK_BOX(identity), preset_val_label, FALSE, FALSE, 0);
+
+    GtkWidget* badge_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    preset_state_badge = make_pill("Factory preset", "cf-voicing-badge");
+    mode_badge_label = make_pill("Pure 1st-Order · Flat Mono", "cf-voicing-badge");
+    gtk_box_pack_start(GTK_BOX(badge_row), preset_state_badge, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(badge_row), mode_badge_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(identity), badge_row, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(graph_header), identity, TRUE, TRUE, 0);
+
+    GtkWidget* header_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_valign(header_actions, GTK_ALIGN_CENTER);
+
+    preset_combo = gtk_combo_box_text_new();
+    gtk_widget_set_tooltip_text(preset_combo, "Quick-select a factory crossfeed voicing (Ctrl+1..6)");
+    atk_object_set_name(gtk_widget_get_accessible(preset_combo), "Quick preset selector");
+    {
+        GList* cells = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(preset_combo));
+        for (GList* cell = cells; cell; cell = cell->next) {
+            g_object_set(cell->data, "ellipsize", PANGO_ELLIPSIZE_END, "max-width-chars", 16, nullptr);
+        }
+        g_list_free(cells);
+    }
+    g_signal_connect(preset_combo, "changed", G_CALLBACK(on_preset_combo_changed), this);
+    gtk_box_pack_start(GTK_BOX(header_actions), preset_combo, FALSE, FALSE, 0);
+
+    reset_button_ = gtk_button_new_from_icon_name("edit-undo-symbolic", GTK_ICON_SIZE_BUTTON);
+    add_class(reset_button_, "cf-reset");
+    atk_object_set_name(gtk_widget_get_accessible(reset_button_), "Reset all settings to Jan Meier defaults");
+    gtk_widget_set_tooltip_text(reset_button_, "Reset to Jan Meier defaults (Ctrl+R)");
+    g_signal_connect(reset_button_, "clicked", G_CALLBACK(on_reset_defaults_clicked), this);
+    gtk_box_pack_start(GTK_BOX(header_actions), reset_button_, FALSE, FALSE, 0);
+
+    gtk_box_pack_end(GTK_BOX(graph_header), header_actions, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(graph_card), graph_header, FALSE, FALSE, 0);
+
     preset_desc_label = make_label("", "dim-label");
     gtk_box_pack_start(GTK_BOX(graph_card), preset_desc_label, FALSE, FALSE, 0);
+
+    response_caption = make_label("Filter frequency response · 48.0 kHz (steady-state model, not live audio)", "dim-label");
+    add_class(response_caption, "cf-caption");
     GtkWidget* chart_heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(chart_heading), response_caption, TRUE, TRUE, 0);
-    gtk_box_pack_end(GTK_BOX(chart_heading), make_label("Drag the crossover marker ↔", "cf-caption"), FALSE, FALSE, 0);
+    GtkWidget* drag_hint = make_pill("Drag fc ↔", "cf-kbd");
+    gtk_widget_set_tooltip_text(drag_hint, "Drag the fc marker on the chart or press Shift+Left/Right while chart is focused");
+    gtk_box_pack_end(GTK_BOX(chart_heading), drag_hint, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(graph_card), chart_heading, FALSE, FALSE, 0);
+
     gtk_box_pack_start(GTK_BOX(graph_card), response_graph.create(), FALSE, FALSE, 0);
     response_graph.crossover_callback = [this](double frequency) {
         gtk_adjustment_set_value(freq_adj, frequency);
@@ -935,7 +1177,8 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
                 freq, mono_db, side_db, phase_deg, delay_us);
         } else {
             std::snprintf(summary, sizeof(summary),
-                "▶ %.0f\xC2\xA0Hz · Mono Bypassed (%+.2f\xC2\xA0" "dB) · Δθ 0.0°", freq, mono_db);
+                "▶ %.0f\xC2\xA0Hz · Mono Bypassed (%+.2f\xC2\xA0" "dB) · Side %+.2f\xC2\xA0" "dB · Δθ 0.0°",
+                freq, mono_db, side_db);
         }
         gtk_label_set_text(GTK_LABEL(response_summary), summary);
     };
@@ -944,25 +1187,31 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
         if (!CrossfeedDSP::valid_sample_rate(state.sample_rate)) return;
         update_response_summary();
     };
-    gtk_widget_set_tooltip_text(graph_card, "Steady-state frequency response of the filter. Solid line: Mono (L+R); Dashed line: Side (L-R). Hover curve for exact values.");
+    gtk_widget_set_tooltip_text(graph_card,
+        "Calculated steady-state filter frequency response (not a live audio spectrum). "
+        "Solid line: Mono sum (L+R); Dashed line: Side difference (L-R).");
     gtk_box_pack_start(GTK_BOX(controls_box), graph_card, FALSE, FALSE, 0);
+
     workspace_switcher = gtk_stack_switcher_new();
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(workspace_switcher), GTK_STACK(tuning_stack));
     add_class(workspace_switcher, "cf-navigation");
     gtk_widget_set_halign(workspace_switcher, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(workspace_switcher, "Switch workspaces without altering audio (Alt+1 / Alt+2 / Alt+3)");
     gtk_box_pack_start(GTK_BOX(controls_box), workspace_switcher, FALSE, FALSE, 0);
+
     gtk_box_pack_start(GTK_BOX(controls_box), tuning_stack, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(controls_box), build_listening(), FALSE, FALSE, 0);
 
     // Unified Status & Actions Strip
     GtkWidget* status_card = make_card();
-    GtkWidget* status_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget* status_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
 
-    status_dot_label = make_label("Active", "cf-pill");
+    status_dot_label = make_pill("Active", "cf-pill");
     gtk_widget_set_valign(status_dot_label, GTK_ALIGN_CENTER);
     gtk_box_pack_start(GTK_BOX(status_row), status_dot_label, FALSE, FALSE, 0);
 
-    fallback_pill = make_label("", "cf-pill");
+    fallback_pill = make_pill("", "cf-pill");
+    add_class(fallback_pill, "cf-pill-warn");
     gtk_widget_set_no_show_all(fallback_pill, TRUE);
     gtk_widget_set_valign(fallback_pill, GTK_ALIGN_CENTER);
     gtk_widget_set_tooltip_text(fallback_pill,
@@ -970,14 +1219,14 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
         "No gain is applied; processing resumes automatically at a supported rate.");
     gtk_box_pack_start(GTK_BOX(status_row), fallback_pill, FALSE, FALSE, 0);
 
-    GtkWidget* info_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    GtkWidget* info_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_set_valign(info_box, GTK_ALIGN_CENTER);
 
     target_val_label = make_label("", "cf-heading");
     gtk_label_set_line_wrap(GTK_LABEL(target_val_label), FALSE);
     gtk_label_set_ellipsize(GTK_LABEL(target_val_label), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(target_val_label), 28);
     gtk_box_pack_start(GTK_BOX(info_box), target_val_label, FALSE, FALSE, 0);
-    gtk_label_set_max_width_chars(GTK_LABEL(target_val_label), 24);
 
     backend_val_label = make_label("", "dim-label");
     gtk_label_set_line_wrap(GTK_LABEL(backend_val_label), FALSE);
@@ -991,17 +1240,21 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     gtk_box_pack_start(GTK_BOX(status_row), info_box, TRUE, TRUE, 0);
 
     GtkWidget* actions_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget* restart = gtk_button_new_with_label("Restart");
-    add_class(restart, "flat");
-    gtk_widget_set_tooltip_text(restart, "Restart audio engine service");
-    g_signal_connect(restart, "clicked", G_CALLBACK(on_restart_engine_clicked), this);
-    gtk_box_pack_start(GTK_BOX(actions_box), restart, FALSE, FALSE, 0);
+    status_restart_button_ = gtk_button_new_with_label("Restart");
+    add_class(status_restart_button_, "flat");
+    gtk_widget_set_tooltip_text(status_restart_button_,
+        preview_mode ? "Simulate engine restart (preview)" : "Restart audio engine service");
+    atk_object_set_name(gtk_widget_get_accessible(status_restart_button_), "Restart audio engine");
+    g_signal_connect(status_restart_button_, "clicked", G_CALLBACK(on_restart_engine_clicked), this);
+    gtk_box_pack_start(GTK_BOX(actions_box), status_restart_button_, FALSE, FALSE, 0);
 
-    GtkWidget* stop = gtk_button_new_with_label("Stop");
-    add_class(stop, "flat");
-    gtk_widget_set_tooltip_text(stop, "Stop audio engine service");
-    g_signal_connect(stop, "clicked", G_CALLBACK(on_stop_engine_clicked), this);
-    gtk_box_pack_start(GTK_BOX(actions_box), stop, FALSE, FALSE, 0);
+    status_stop_button_ = gtk_button_new_with_label("Stop");
+    add_class(status_stop_button_, "flat");
+    gtk_widget_set_tooltip_text(status_stop_button_,
+        preview_mode ? "Simulate stopped engine view (preview)" : "Stop audio engine service");
+    atk_object_set_name(gtk_widget_get_accessible(status_stop_button_), "Stop audio engine");
+    g_signal_connect(status_stop_button_, "clicked", G_CALLBACK(on_stop_engine_clicked), this);
+    gtk_box_pack_start(GTK_BOX(actions_box), status_stop_button_, FALSE, FALSE, 0);
 
     gtk_box_pack_end(GTK_BOX(status_row), actions_box, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(status_card), status_row, FALSE, FALSE, 0);
@@ -1025,17 +1278,20 @@ void CrossfeedGuiApp::build_ui(GtkApplication* app_param) {
     gtk_label_set_markup(GTK_LABEL(msg_title), "<span size='large' weight='bold'>Crossfeed Engine Stopped</span>");
     gtk_box_pack_start(GTK_BOX(stopped_box), msg_title, FALSE, FALSE, 0);
 
-    GtkWidget* msg_sub = gtk_label_new("The audio filter engine is currently inactive.\nClick below to start the background daemon\n(supports PipeWire and PulseAudio on any init system).");
+    GtkWidget* msg_sub = gtk_label_new(
+        "The audio filter engine is currently inactive.\n"
+        "Click below to start the background daemon\n"
+        "(supports PipeWire, PulseAudio, and ALSA).");
     gtk_label_set_justify(GTK_LABEL(msg_sub), GTK_JUSTIFY_CENTER);
     gtk_label_set_line_wrap(GTK_LABEL(msg_sub), TRUE);
-    gtk_label_set_max_width_chars(GTK_LABEL(msg_sub), 38);
-    gtk_style_context_add_class(gtk_widget_get_style_context(msg_sub), "dim-label");
+    gtk_label_set_max_width_chars(GTK_LABEL(msg_sub), 42);
+    add_class(msg_sub, "dim-label");
     gtk_box_pack_start(GTK_BOX(stopped_box), msg_sub, FALSE, FALSE, 0);
 
     GtkWidget* start_btn = gtk_button_new_with_label("Start Crossfeed Engine");
     stopped_start_button_ = start_btn;
     gtk_widget_set_size_request(start_btn, 220, 42);
-    gtk_style_context_add_class(gtk_widget_get_style_context(start_btn), "suggested-action");
+    add_class(start_btn, "suggested-action");
     g_signal_connect(start_btn, "clicked", G_CALLBACK(on_start_engine_clicked), this);
     gtk_box_pack_start(GTK_BOX(stopped_box), start_btn, FALSE, FALSE, 8);
 

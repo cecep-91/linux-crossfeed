@@ -65,7 +65,12 @@ void AlsaBackend::configure_capture(const std::string& device) {
 }
 
 bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32_t sample_rate, uint32_t buffer_frames) {
+    cleanup();
+    stop_requested_.store(false, std::memory_order_release);
+    if (!dsp || buffer_frames == 0 || buffer_frames > 65536) return false;
+
     dsp_ = dsp;
+    requested_target_ = target_sink.empty() ? "auto" : target_sink;
     sample_rate_ = sample_rate;
     buffer_frames_ = buffer_frames;
 
@@ -94,24 +99,19 @@ bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32
 
     if (!set_hw_params(capture_handle_, capture_rate, capture_frames)) {
         std::cerr << "[crossfeed] ALSA: Failed to set capture hw params." << std::endl;
-        snd_pcm_close(capture_handle_);
-        capture_handle_ = nullptr;
+        cleanup();
         return false;
     }
 
     if (snd_pcm_open(&playback_handle_, out_device_.c_str(), SND_PCM_STREAM_PLAYBACK, 0) < 0) {
         std::cerr << "[crossfeed] ALSA: Failed to open playback device " << out_device_ << std::endl;
-        snd_pcm_close(capture_handle_);
-        capture_handle_ = nullptr;
+        cleanup();
         return false;
     }
 
     if (!set_hw_params(playback_handle_, playback_rate, playback_frames)) {
         std::cerr << "[crossfeed] ALSA: Failed to set playback hw params." << std::endl;
-        snd_pcm_close(playback_handle_);
-        snd_pcm_close(capture_handle_);
-        playback_handle_ = nullptr;
-        capture_handle_ = nullptr;
+        cleanup();
         return false;
     }
 
@@ -119,16 +119,16 @@ bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32
         std::cerr << "[crossfeed] ALSA: capture negotiated " << capture_rate << " Hz but playback "
                   << playback_rate << " Hz. Refusing to run pitch-shifted; choose devices that "
                      "share a rate or set --rate accordingly.\n";
-        snd_pcm_close(playback_handle_);
-        snd_pcm_close(capture_handle_);
-        playback_handle_ = nullptr;
-        capture_handle_ = nullptr;
+        cleanup();
         return false;
     }
     sample_rate_ = playback_rate;
-    buffer_frames_ = playback_frames;
+    const uint32_t chosen_frames = playback_frames > 0 ? playback_frames : buffer_frames;
+    buffer_frames_ = std::clamp(chosen_frames, 1u, 65536u);
 
-    if (!dsp_->set_params(static_cast<float>(sample_rate_), dsp_->get_level_db(), dsp_->get_freq_hz(), dsp_->is_enabled())) {
+    const auto req = dsp_->get_requested_params();
+    if (!dsp_->set_all_params(static_cast<float>(sample_rate_), req.level_db, req.freq_hz,
+                              req.delay_us, req.enabled, req.limiter)) {
         std::cerr << "[crossfeed] ALSA: Negotiated rate " << sample_rate_
                   << " Hz is outside supported DSP range (8000-192000 Hz)." << std::endl;
         cleanup();
@@ -139,19 +139,53 @@ bool AlsaBackend::init(CrossfeedDSP* dsp, const std::string& target_sink, uint32
 
 bool AlsaBackend::run() {
     if (!capture_handle_ || !playback_handle_ || !dsp_) return false;
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        cleanup();
+        return true;
+    }
 
-    running_.store(true);
+    running_.store(true, std::memory_order_release);
     std::cout << "[crossfeed] ALSA audio loop running (" << sample_rate_ << " Hz, " << buffer_frames_ << " frames)..." << std::endl;
 
     std::vector<float> in_buf(buffer_frames_ * 2);
     std::vector<float> out_buf(buffer_frames_ * 2);
+    bool fatal_error = false;
+    bool wait_supported = true;
 
-    while (!stop_requested_.load()) {
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        if (wait_supported) {
+            if (snd_pcm_state(capture_handle_) == SND_PCM_STATE_PREPARED) {
+                if (snd_pcm_start(capture_handle_) < 0) {
+                    wait_supported = false;
+                }
+            }
+            if (wait_supported) {
+                const int wrc = snd_pcm_wait(capture_handle_, 100);
+                if (wrc == 0) continue;
+                if (wrc < 0) {
+                    if (wrc == -EAGAIN || wrc == -EINTR) continue;
+                    const int rec = snd_pcm_recover(capture_handle_, wrc, 1);
+                    if (rec < 0) {
+                        if (!stop_requested_.load(std::memory_order_acquire)) {
+                            std::cerr << "[crossfeed] ALSA capture wait error: " << snd_strerror(rec) << std::endl;
+                            fatal_error = true;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+
         snd_pcm_sframes_t r = snd_pcm_readi(capture_handle_, in_buf.data(), buffer_frames_);
         if (r < 0) {
-            r = snd_pcm_recover(capture_handle_, static_cast<int>(r), 0);
-            if (r < 0) {
-                if (!stop_requested_.load()) std::cerr << "[crossfeed] ALSA read error." << std::endl;
+            if (r == -EAGAIN || r == -EINTR) continue;
+            const int rec = snd_pcm_recover(capture_handle_, static_cast<int>(r), 1);
+            if (rec < 0) {
+                if (!stop_requested_.load(std::memory_order_acquire)) {
+                    std::cerr << "[crossfeed] ALSA read error: " << snd_strerror(rec) << std::endl;
+                    fatal_error = true;
+                }
                 break;
             }
             continue;
@@ -161,41 +195,53 @@ bool AlsaBackend::run() {
         dsp_->process_interleaved(in_buf.data(), out_buf.data(), static_cast<size_t>(r));
 
         snd_pcm_sframes_t written = 0;
-        while (written < r && !stop_requested_.load()) {
+        while (written < r && !stop_requested_.load(std::memory_order_acquire)) {
             snd_pcm_sframes_t w = snd_pcm_writei(
                 playback_handle_, out_buf.data() + static_cast<size_t>(written) * 2,
                 static_cast<snd_pcm_uframes_t>(r - written));
             if (w < 0) {
-                w = snd_pcm_recover(playback_handle_, static_cast<int>(w), 0);
-                if (w < 0) {
-                    if (!stop_requested_.load()) std::cerr << "[crossfeed] ALSA write error." << std::endl;
+                if (w == -EINTR) continue;
+                if (w == -EAGAIN) {
+                    (void)snd_pcm_wait(playback_handle_, 50);
+                    continue;
+                }
+                const int rec = snd_pcm_recover(playback_handle_, static_cast<int>(w), 1);
+                if (rec < 0) {
+                    if (!stop_requested_.load(std::memory_order_acquire)) {
+                        std::cerr << "[crossfeed] ALSA write error: " << snd_strerror(rec) << std::endl;
+                        fatal_error = true;
+                    }
                     break;
                 }
                 continue;
             }
-            if (w == 0) break;
+            if (w == 0) {
+                (void)snd_pcm_wait(playback_handle_, 50);
+                continue;
+            }
             written += w;
         }
-        if (written < r && !stop_requested_.load()) break;
+        if (fatal_error) break;
     }
 
-    running_.store(false);
+    running_.store(false, std::memory_order_release);
     cleanup();
-    return true;
+    return !fatal_error || stop_requested_.load(std::memory_order_acquire);
 }
 
 void AlsaBackend::stop() {
-    stop_requested_.store(true);
+    stop_requested_.store(true, std::memory_order_release);
 }
 
 void AlsaBackend::cleanup() {
-    running_.store(false);
+    running_.store(false, std::memory_order_release);
     if (playback_handle_) {
         snd_pcm_drop(playback_handle_);
         snd_pcm_close(playback_handle_);
         playback_handle_ = nullptr;
     }
     if (capture_handle_) {
+        snd_pcm_drop(capture_handle_);
         snd_pcm_close(capture_handle_);
         capture_handle_ = nullptr;
     }

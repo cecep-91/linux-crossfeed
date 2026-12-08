@@ -977,6 +977,500 @@ static void test_meter_warmup_and_tp_reset() {
     }
 }
 
+static void test_delay_line_max_clamp_and_helpers() {
+    std::cout << "[TEST] DelayLine max-delay wrap guard, LookaheadRing, PeakHold, and preset edge cases...\n";
+    // 1. DelayLine max clamp must never wrap idx3 into delay 0 (newest sample).
+    {
+        DelayLine dl;
+        dl.reset();
+        // Fill oldest entries with small values [1..2047] and newest sample (delay 0) with 99999.0f.
+        for (size_t i = 0; i < DelayLine::BUFFER_SIZE - 1; ++i) {
+            dl.write(1.0f);
+        }
+        dl.write(99999.0f); // delay 0 = 99999.0f; delays 1..2047 = 1.0f!
+
+        assert(dl.read(0.0f) == 99999.0f);
+        assert(dl.read(-5.0f) == 99999.0f);
+        assert(dl.read(0.0005f) == 99999.0f);
+        assert(std::abs(dl.read(0.5f) - (0.5f * 99999.0f + 0.5f * 1.0f)) < 1e-2f);
+        for (float huge_d : {2045.0f, 2045.5f, 2046.0f, 2046.5f, 2047.0f, 5000.0f}) {
+            const float val = dl.read(huge_d);
+            assert(std::abs(val - 1.0f) < 1e-5f); // Must never touch 99999.0f at delay 0!
+        }
+    }
+
+    // 2. LookaheadRing and PeakHold boundary & NaN safety.
+    {
+        LookaheadRing ring;
+        ring.configure(0); // Clamps to 1
+        assert(ring.process(3.0f) == 0.0f);
+        assert(ring.process(7.0f) == 3.0f);
+        ring.configure(99999); // Clamps to CAPACITY - 2
+        ring.reset();
+        assert(ring.process(1.0f) == 0.0f);
+
+        PeakHold hold;
+        hold.configure(0); // Clamps to 1
+        assert(hold.process(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+        assert(hold.process(2.5f) == 2.5f);
+        assert(hold.process(0.5f) == 0.5f);
+
+        hold.configure(4);
+        assert(hold.process(1.0f) == 1.0f);
+        assert(hold.process(4.0f) == 4.0f);
+        assert(hold.process(2.0f) == 4.0f);
+        assert(hold.process(std::numeric_limits<float>::quiet_NaN()) == 4.0f);
+        assert(hold.process(0.5f) == 4.0f);
+        assert(hold.process(0.5f) == 2.0f); // 4.0f expired after 4 samples!
+        for (int i = 0; i < 5000; ++i) {
+            const float r = hold.process(0.25f);
+            assert(std::isfinite(r) && r >= 0.25f);
+        }
+    }
+
+    // 3. Preset lookup & active detection edge cases.
+    {
+        assert(find_preset("") == nullptr);
+        assert(find_preset("   ---   ") == nullptr);
+        assert(find_preset("a") == nullptr);
+        assert(find_preset("e") == nullptr);
+        assert(find_preset("Meier custom") == nullptr);
+        assert(find_preset("not_meier") == nullptr);
+        assert(find_preset("invalid_bs2b_99") == nullptr);
+        assert(find_preset("jm") != nullptr && std::string(find_preset("jm")->id) == "jm1");
+        assert(find_preset("JM-1 Diffuse") != nullptr && std::string(find_preset("JM-1 Diffuse")->id) == "jm1");
+        assert(find_preset("bauer") != nullptr && std::string(find_preset("bauer")->id) == "bs2b");
+        assert(find_preset("moy") != nullptr && std::string(find_preset("moy")->id) == "chumoy");
+
+        assert(detect_active_preset(std::numeric_limits<float>::quiet_NaN(), 650.f, 0.f) == nullptr);
+        assert(detect_active_preset(-9.5f, std::numeric_limits<float>::infinity(), 0.f) == nullptr);
+        assert(detect_active_preset(-9.5f, 650.f, -std::numeric_limits<float>::infinity()) == nullptr);
+    }
+}
+
+static void test_boundary_rates_hops_and_limiter_recovery() {
+    std::cout << "[TEST] Boundary/invalid sample rates, mid-fade rate hops, and limiter rate/reset recovery...\n";
+
+    // 1. Exhaustive invalid sample-rate rejection across all setters (including set_snapshot when requested_rate_ != 0).
+    {
+        CrossfeedDSP dsp;
+        dsp.request_sample_rate(48000);
+        assert(dsp.service_sample_rate());
+        const auto baseline = dsp.get_params();
+
+        const float bad_rates[] = {
+            0.0f, -0.0f, -1.0f, -48000.0f, 1.0f, 7999.0f, 7999.99f,
+            192000.5f, 192001.0f, 384000.0f,
+            std::numeric_limits<float>::denorm_min(),
+            -std::numeric_limits<float>::denorm_min(),
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::signaling_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity()
+        };
+        for (float bad : bad_rates) {
+            assert(!CrossfeedDSP::valid_sample_rate(bad));
+            assert(!dsp.set_params(bad, -10.0f, 700.0f, true));
+            assert(!dsp.set_all_params(bad, -10.0f, 700.0f, 100.0f, true, false));
+            FilterParams snap = baseline;
+            snap.sample_rate = bad;
+            snap.level_db = -18.0f;
+            assert(!dsp.set_snapshot(snap));
+            assert(dsp.get_params().generation == baseline.generation);
+            assert(dsp.get_params().level_db == baseline.level_db);
+        }
+
+        for (float good : {8000.0f, 44100.0f, 48000.0f, 96000.0f, 192000.0f}) {
+            assert(CrossfeedDSP::valid_sample_rate(good));
+        }
+    }
+
+    // 2. compute_lowpass_1p extreme/subnormal/near-Nyquist pole-on-unit-circle protection.
+    {
+        for (float fs : {8000.0f, 48000.0f, 192000.0f}) {
+            for (float edge_fc : {0.0f, -10.0f, std::numeric_limits<float>::denorm_min(),
+                                  1e-6f, fs * 0.5f - 1e-5f, fs * 0.5f, fs,
+                                  std::numeric_limits<float>::quiet_NaN(),
+                                  std::numeric_limits<float>::infinity()}) {
+                OnePoleCoeffs c;
+                CrossfeedDSP::compute_lowpass_1p(c, fs, edge_fc);
+                assert(!is_invalid_float(c.b0) && !is_invalid_float(c.b1) && !is_invalid_float(c.a1));
+                assert(stable_1p(c));
+            }
+        }
+    }
+
+    // 3. unsupported -> valid -> unsupported (including rate = 0, 7999, 192001) & rapid rate hops mid-fade.
+    {
+        CrossfeedDSP dsp;
+        assert(dsp.set_all_params(48000.0f, -6.0f, 900.0f, 200.0f, true, false));
+        assert(dsp.set_preamp_db(-6.0f));
+        std::array<float, 512> in{}, out{};
+        for (size_t i = 0; i < 256; ++i) {
+            in[2 * i] = 0.35f;
+            in[2 * i + 1] = -0.25f;
+        }
+
+        // Start at unsupported rate 0 -> unscaled dry passthrough
+        dsp.request_sample_rate(0);
+        assert(!dsp.service_sample_rate());
+        dsp.process_interleaved(in.data(), out.data(), 256);
+        assert(out == in);
+
+        // Transition to valid boundary 8000 Hz -> smooth fade recovery, then hop mid-fade!
+        const uint32_t hop_sequence[] = {8000, 44100, 7999, 48000, 96000, 192001, 192000, 0, 48000};
+        for (uint32_t r : hop_sequence) {
+            dsp.request_sample_rate(r);
+            dsp.process_interleaved(in.data(), out.data(), 64); // Unserviced or unsupported
+            for (float s : out) assert(!is_invalid_float(s));
+            const bool ok = dsp.service_sample_rate();
+            assert(ok == CrossfeedDSP::valid_sample_rate(static_cast<float>(r)));
+            // Trigger mid-fade parameter update and process partial fade before next hop
+            dsp.set_level_db((r % 2 == 0) ? -8.0f : -14.0f);
+            for (int b = 0; b < 3; ++b) {
+                dsp.process_interleaved(in.data(), out.data(), 64);
+                for (float s : out) assert(!is_invalid_float(s) && std::abs(s) <= 1.0f);
+            }
+        }
+    }
+
+    // 4. Regression: 48000 -> unsupported (384000) -> 48000 with limiter ON must purge stale
+    // lookahead audio and stale gain reduction, and explicit reset() must reset limiter_gain to 1.0.
+    {
+        CrossfeedDSP dsp;
+        assert(dsp.set_all_params(48000.0f, -9.5f, 650.0f, 0.0f, false, true));
+        assert(dsp.set_preamp_db(12.0f));
+        std::array<float, 512> loud{}, silent{}, quiet{}, out{};
+        loud.fill(0.9f);
+        silent.fill(0.0f);
+        quiet.fill(0.1f);
+
+        for (int b = 0; b < 10; ++b) dsp.process_interleaved(loud.data(), out.data(), 256);
+        assert(dsp.get_listening_status().limiter_gain < 0.5f);
+
+        // Hop to unsupported 384000 Hz while silent, then back to 48000 Hz while silent:
+        // zero stale 0.9f samples from the pre-hop 5 ms lookahead ring may replay!
+        dsp.request_sample_rate(384000);
+        assert(!dsp.service_sample_rate());
+        dsp.process_interleaved(silent.data(), out.data(), 256);
+        for (float s : out) assert(s == 0.0f);
+
+        dsp.request_sample_rate(48000);
+        assert(dsp.service_sample_rate());
+        for (int b = 0; b < 6; ++b) {
+            dsp.process_interleaved(silent.data(), out.data(), 256);
+            for (float s : out) assert(s == 0.0f);
+        }
+
+        // Drive heavy limiting again, then call reset() + set preamp 0 dB with quiet signal:
+        // limiter_gain must immediately recover to 1.0f without an 80 ms stale-envelope sag!
+        for (int b = 0; b < 10; ++b) dsp.process_interleaved(loud.data(), out.data(), 256);
+        assert(dsp.get_listening_status().limiter_gain < 0.5f);
+        assert(dsp.set_preamp_db(0.0f));
+        dsp.reset();
+        for (int b = 0; b < 4; ++b) dsp.process_interleaved(quiet.data(), out.data(), 256);
+        assert(dsp.get_listening_status().limiter_gain == 1.0f);
+        for (float s : out) assert(std::abs(s - 0.1f) < 1e-6f);
+    }
+}
+
+static void test_nan_inf_subnormal_controls_and_audio_paths() {
+    std::cout << "[TEST] NaN, +/-Inf, and subnormals across control parameters and planar/interleaved audio...\n";
+
+    const float sub_pos = std::numeric_limits<float>::denorm_min();
+    const float sub_neg = -std::numeric_limits<float>::denorm_min();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float snan = std::numeric_limits<float>::signaling_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    // 1. Subnormal control parameters and tiny delay_us that would underflow delay_samples:
+    // accepted (finite), clamped/flushed so zero subnormals exist in get_params() or get_requested_params().
+    {
+        CrossfeedDSP dsp;
+        for (float sub : {sub_pos, sub_neg, 1e-40f, -1e-40f, 1e-37f}) {
+            assert(dsp.set_level_db(sub));
+            assert(dsp.set_freq_hz(sub));
+            assert(dsp.set_delay_us(sub));
+            assert(dsp.set_preamp_db(sub));
+            for (const auto& p : {dsp.get_params(), dsp.get_requested_params()}) {
+                assert(!is_invalid_float(p.sample_rate));
+                assert(!is_invalid_float(p.level_db));
+                assert(!is_invalid_float(p.freq_hz));
+                assert(!is_invalid_float(p.delay_us));
+                assert(!is_invalid_float(p.preamp_db));
+                assert(!is_invalid_float(p.preamp_linear));
+                assert(!is_invalid_float(p.cross_gain));
+                assert(!is_invalid_float(p.delay_samples));
+                assert(!is_invalid_float(p.cross_coeffs.b0));
+                assert(!is_invalid_float(p.cross_coeffs.b1));
+                assert(!is_invalid_float(p.cross_coeffs.a1));
+            }
+        }
+    }
+
+    // 2. Subnormal input audio samples across active, bypass, mid-fade, AND unsupported-rate passthrough:
+    // must flush to +0.0f on BOTH planar and interleaved paths WITHOUT setting input_invalid!
+    {
+        for (int mode = 0; mode < 4; ++mode) {
+            CrossfeedDSP dsp_i, dsp_p;
+            for (auto* d : {&dsp_i, &dsp_p}) {
+                assert(d->set_all_params(48000.0f, -9.5f, 650.0f, 120.0f, mode != 1, mode == 2));
+                if (mode == 3) d->request_sample_rate(192001); // Unsupported passthrough!
+            }
+            std::array<float, 32> in_i{}, out_i{};
+            std::array<float, 16> in_l{}, in_r{}, out_l{}, out_r{};
+            for (size_t k = 0; k < 16; ++k) {
+                const float v = (k % 2 == 0) ? sub_pos : sub_neg;
+                in_i[2 * k] = in_l[k] = v;
+                in_i[2 * k + 1] = in_r[k] = -v;
+            }
+            dsp_i.process_interleaved(in_i.data(), out_i.data(), 16);
+            dsp_p.process_planar(in_l.data(), in_r.data(), out_l.data(), out_r.data(), 16);
+            for (size_t k = 0; k < 16; ++k) {
+                assert(!is_invalid_float(out_i[2 * k]) && out_i[2 * k] == 0.0f);
+                assert(!is_invalid_float(out_i[2 * k + 1]) && out_i[2 * k + 1] == 0.0f);
+                assert(!is_invalid_float(out_l[k]) && out_l[k] == 0.0f);
+                assert(!is_invalid_float(out_r[k]) && out_r[k] == 0.0f);
+            }
+            assert(!dsp_i.get_listening_status().input_invalid);
+            assert(!dsp_p.get_listening_status().input_invalid);
+        }
+    }
+
+    // 3. Signaling/quiet NaN and +/-Inf across planar & interleaved (including in-place & passthrough)
+    {
+        for (bool passthrough : {false, true}) {
+            CrossfeedDSP dsp_i, dsp_p;
+            for (auto* d : {&dsp_i, &dsp_p}) {
+                assert(d->set_all_params(48000.0f, -7.0f, 1200.0f, 70.0f, true, true));
+                if (passthrough) d->request_sample_rate(0);
+            }
+            std::array<float, 16> buf_i{qnan, 0.2f, 0.2f, snan, pinf, -0.2f, -0.2f, ninf,
+                                        sub_pos, sub_neg, 0.1f, -0.1f, 0.2f, -0.2f, 0.0f, 0.0f};
+            std::array<float, 8> buf_l{}, buf_r{};
+            for (size_t k = 0; k < 8; ++k) {
+                buf_l[k] = buf_i[2 * k];
+                buf_r[k] = buf_i[2 * k + 1];
+            }
+            // In-place processing!
+            dsp_i.process_interleaved(buf_i.data(), buf_i.data(), 8);
+            dsp_p.process_planar(buf_l.data(), buf_r.data(), buf_l.data(), buf_r.data(), 8);
+            for (size_t k = 0; k < 8; ++k) {
+                assert(!is_invalid_float(buf_i[2 * k]) && !is_invalid_float(buf_i[2 * k + 1]));
+                assert(buf_i[2 * k] == buf_l[k] && buf_i[2 * k + 1] == buf_r[k]);
+            }
+            assert(dsp_i.get_listening_status().input_invalid);
+            assert(dsp_p.get_listening_status().input_invalid);
+        }
+    }
+
+    // 4. Null-pointer and 0-frame guards on both planar and interleaved paths.
+    {
+        CrossfeedDSP dsp;
+        std::array<float, 8> out_i{};
+        out_i.fill(1.0f);
+        dsp.process_interleaved(nullptr, out_i.data(), 4);
+        for (float x : out_i) assert(x == 0.0f);
+        dsp.process_interleaved(out_i.data(), nullptr, 4);
+        dsp.process_interleaved(nullptr, nullptr, 0);
+
+        std::array<float, 4> ol{1.f, 1.f, 1.f, 1.f}, orr{1.f, 1.f, 1.f, 1.f};
+        dsp.process_planar(nullptr, ol.data(), ol.data(), orr.data(), 4);
+        for (size_t k = 0; k < 4; ++k) assert(ol[k] == 0.0f && orr[k] == 0.0f);
+        dsp.process_planar(ol.data(), orr.data(), nullptr, orr.data(), 4);
+        dsp.process_planar(nullptr, nullptr, nullptr, nullptr, 0);
+    }
+}
+
+static void test_planar_interleaved_bit_exact_all_scenarios() {
+    std::cout << "[TEST] Bit-exact equivalence between process_planar() and process_interleaved() across all scenarios...\n";
+
+    CrossfeedDSP dsp_i, dsp_p;
+    for (auto* d : {&dsp_i, &dsp_p}) {
+        assert(d->set_all_params(48000.0f, -9.5f, 650.0f, 0.0f, true, false));
+    }
+
+    size_t sample_cursor = 0;
+    auto run_step = [&](size_t frames, bool inject_poison = false) {
+        std::vector<float> in_i(frames * 2), out_i(frames * 2);
+        std::vector<float> in_l(frames), in_r(frames), out_l(frames), out_r(frames);
+        for (size_t n = 0; n < frames; ++n) {
+            const float t = static_cast<float>(sample_cursor + n);
+            float l = 0.6f * std::sin(2.0f * float(M_PI) * 310.0f * t / 48000.0f) +
+                      0.35f * std::cos(2.0f * float(M_PI) * 2400.0f * t / 48000.0f);
+            float r = -0.5f * std::cos(2.0f * float(M_PI) * 520.0f * t / 48000.0f) +
+                      0.4f * std::sin(2.0f * float(M_PI) * 4100.0f * t / 48000.0f);
+            if (inject_poison && n == 0) l = std::numeric_limits<float>::quiet_NaN();
+            if (inject_poison && n == frames / 2) r = std::numeric_limits<float>::denorm_min();
+            in_i[2 * n] = in_l[n] = l;
+            in_i[2 * n + 1] = in_r[n] = r;
+        }
+        sample_cursor += frames;
+        dsp_i.process_interleaved(in_i.data(), out_i.data(), frames);
+        dsp_p.process_planar(in_l.data(), in_r.data(), out_l.data(), out_r.data(), frames);
+        for (size_t n = 0; n < frames; ++n) {
+            assert(!is_invalid_float(out_i[2 * n]) && !is_invalid_float(out_i[2 * n + 1]));
+            assert(std::memcmp(&out_i[2 * n], &out_l[n], sizeof(float)) == 0);
+            assert(std::memcmp(&out_i[2 * n + 1], &out_r[n], sizeof(float)) == 0);
+        }
+        const auto mi = dsp_i.get_listening_status();
+        const auto mp = dsp_p.get_listening_status();
+        auto eq_f = [](float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; };
+        assert(eq_f(mi.input_peak, mp.input_peak) && eq_f(mi.output_peak, mp.output_peak));
+        assert(eq_f(mi.input_hold, mp.input_hold) && eq_f(mi.output_hold, mp.output_hold));
+        assert(mi.input_clip == mp.input_clip && mi.output_clip == mp.output_clip);
+        assert(mi.input_invalid == mp.input_invalid && eq_f(mi.limiter_gain, mp.limiter_gain));
+        assert(eq_f(mi.in_l, mp.in_l) && eq_f(mi.in_r, mp.in_r));
+        assert(eq_f(mi.out_l, mp.out_l) && eq_f(mi.out_r, mp.out_r));
+        assert(eq_f(mi.hold_in_l, mp.hold_in_l) && eq_f(mi.hold_in_r, mp.hold_in_r));
+        assert(eq_f(mi.hold_out_l, mp.hold_out_l) && eq_f(mi.hold_out_r, mp.hold_out_r));
+        assert(eq_f(mi.tp_in, mp.tp_in) && eq_f(mi.tp_out, mp.tp_out) && eq_f(mi.rms_out, mp.rms_out));
+        assert(eq_f(mi.env_in_l, mp.env_in_l) && eq_f(mi.env_in_r, mp.env_in_r));
+        assert(eq_f(mi.env_out_l, mp.env_out_l) && eq_f(mi.env_out_r, mp.env_out_r));
+    };
+
+    // 1. Varied block sizes in steady state
+    for (size_t sz : {1, 3, 7, 64, 127, 256, 513}) run_step(sz);
+
+    // 2. Sub-sample linear delay (<1 sample) -> Catmull-Rom delay (>=1 sample) crossfade + coalescing
+    for (auto* d : {&dsp_i, &dsp_p}) d->set_delay_us(12.0f);
+    run_step(128);
+    for (auto* d : {&dsp_i, &dsp_p}) {
+        d->set_level_db(-4.5f);
+        d->set_freq_hz(1400.0f);
+        d->set_delay_us(340.0f);
+        d->set_preamp_db(-3.0f);
+    }
+    run_step(96); // Mid-fade coalesced update
+    for (auto* d : {&dsp_i, &dsp_p}) d->set_level_db(-12.0f);
+    for (int i = 0; i < 12; ++i) run_step(128);
+
+    // 3. Store A, switch to bypass, store B with limiter + +9 dB boost, switch A/B
+    for (auto* d : {&dsp_i, &dsp_p}) assert(d->store_slot(0));
+    for (auto* d : {&dsp_i, &dsp_p}) d->set_enabled(false);
+    for (int i = 0; i < 10; ++i) run_step(128);
+    for (auto* d : {&dsp_i, &dsp_p}) {
+        assert(d->set_all_params(48000.0f, -6.0f, 850.0f, 180.0f, true, true));
+        assert(d->set_preamp_db(9.0f));
+        assert(d->store_slot(1));
+    }
+    for (int i = 0; i < 12; ++i) run_step(128);
+    for (auto* d : {&dsp_i, &dsp_p}) assert(d->recall_slot(0));
+    for (int i = 0; i < 12; ++i) run_step(128);
+    for (auto* d : {&dsp_i, &dsp_p}) assert(d->recall_slot(1));
+    for (int i = 0; i < 12; ++i) run_step(128);
+
+    // 4. Rate hops (valid unserviced -> serviced -> unsupported -> serviced) + poison + reset_meters + reset
+    for (auto* d : {&dsp_i, &dsp_p}) d->request_sample_rate(96000);
+    run_step(64);
+    for (auto* d : {&dsp_i, &dsp_p}) assert(d->service_sample_rate());
+    for (int i = 0; i < 20; ++i) run_step(128);
+
+    for (auto* d : {&dsp_i, &dsp_p}) d->request_sample_rate(7999);
+    run_step(64, true); // Poison during unsupported passthrough
+    for (auto* d : {&dsp_i, &dsp_p}) {
+        d->request_sample_rate(48000);
+        assert(d->service_sample_rate());
+    }
+    run_step(128, true); // Poison during active processing
+    run_step(128);       // State purge block
+    for (auto* d : {&dsp_i, &dsp_p}) d->reset_meters();
+    run_step(64);
+    for (auto* d : {&dsp_i, &dsp_p}) d->reset();
+    run_step(128);
+}
+
+static void test_multi_writer_triple_buffer_stress() {
+    std::cout << "[TEST] Multi-writer + multi-reader + high-frequency RT triple-buffer stress...\n";
+    CrossfeedDSP dsp;
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> rt_blocks{0};
+
+    std::thread rt_thread([&] {
+        std::array<float, 128> in_i{}, out_i{};
+        std::array<float, 64> in_l{}, in_r{}, out_l{}, out_r{};
+        static constexpr uint32_t rates[] = {8000, 44100, 48000, 96000, 192000, 0, 7999, 192001, 48000};
+        size_t iter = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (iter % 20 == 0) dsp.request_sample_rate(rates[(iter / 20) % 9]);
+            for (size_t n = 0; n < 64; ++n) {
+                const float v = (iter % 9 == 0) ? 1.1f : 0.3f;
+                in_i[2 * n] = in_l[n] = v;
+                in_i[2 * n + 1] = in_r[n] = -v;
+            }
+            if (iter % 29 == 0) in_i[6] = std::numeric_limits<float>::quiet_NaN();
+            if (iter % 31 == 0) in_l[3] = std::numeric_limits<float>::denorm_min();
+            if (iter % 2 == 0) {
+                dsp.process_interleaved(in_i.data(), out_i.data(), 64);
+                for (float x : out_i) assert(!is_invalid_float(x));
+            } else {
+                dsp.process_planar(in_l.data(), in_r.data(), out_l.data(), out_r.data(), 64);
+                for (size_t n = 0; n < 64; ++n) {
+                    assert(!is_invalid_float(out_l[n]) && !is_invalid_float(out_r[n]));
+                }
+            }
+            ++iter;
+            rt_blocks.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    while (rt_blocks.load(std::memory_order_relaxed) == 0) std::this_thread::yield();
+
+    std::vector<std::thread> writers;
+    for (int w = 0; w < 4; ++w) {
+        writers.emplace_back([&, w] {
+            for (int i = 0; i < 400; ++i) {
+                const int k = i + w * 131;
+                dsp.service_sample_rate();
+                dsp.set_level_db(-30.0f + float(k % 28));
+                dsp.set_freq_hz(200.0f + float((k * 37) % 1801));
+                dsp.set_delay_us(float((k * 23) % 501));
+                dsp.set_preamp_db(-24.0f + float(k % 37));
+                dsp.set_limiter((k % 2) == 0);
+                dsp.set_enabled((k % 3) != 0);
+                if (k % 7 == 0) dsp.store_slot(k % 2);
+                if (k % 9 == 0) dsp.recall_slot((k + 1) % 2);
+                if (k % 13 == 0) dsp.reset_meters();
+                if (k % 25 == 0) dsp.reset();
+                if (k % 19 == 0) {
+                    FilterParams snap = dsp.get_requested_params();
+                    snap.level_db = -9.5f;
+                    dsp.set_snapshot(snap);
+                    snap.sample_rate = -1.0f;
+                    assert(!dsp.set_snapshot(snap));
+                }
+            }
+        });
+    }
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 3; ++r) {
+        readers.emplace_back([&] {
+            FilterParams sp;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const auto m = dsp.get_listening_status();
+                assert(!is_invalid_float(m.input_peak) && !is_invalid_float(m.output_peak));
+                assert(!is_invalid_float(m.env_in_l) && !is_invalid_float(m.env_out_l));
+                assert(!is_invalid_float(m.tp_in) && !is_invalid_float(m.tp_out));
+                assert(m.limiter_gain > 0.0f && m.limiter_gain <= 1.0f);
+                const auto p = dsp.get_params();
+                assert(CrossfeedDSP::valid_sample_rate(p.sample_rate));
+                assert(stable_1p(p.cross_coeffs));
+                (void)dsp.get_requested_params();
+                (void)dsp.get_slot(0, sp);
+                (void)dsp.get_slot(1, sp);
+            }
+        });
+    }
+
+    for (auto& w : writers) w.join();
+    stop.store(true, std::memory_order_relaxed);
+    rt_thread.join();
+    for (auto& r : readers) r.join();
+    assert(rt_blocks.load() > 0);
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "Running Crossfeed DSP & Core Test Suite" << std::endl;
@@ -984,11 +1478,16 @@ int main() {
 
     test_onepole_lowpass();
     test_delay_line_interpolation_and_wrap();
+    test_delay_line_max_clamp_and_helpers();
     test_crossfeed_dsp_stability();
     test_config_state_roundtrip();
     test_lockfree_concurrent_processing();
     test_presets();
     test_parameter_boundaries();
+    test_boundary_rates_hops_and_limiter_recovery();
+    test_nan_inf_subnormal_controls_and_audio_paths();
+    test_planar_interleaved_bit_exact_all_scenarios();
+    test_multi_writer_triple_buffer_stress();
     test_full_chain_response();
     test_rate_handoff();
     test_smooth_transitions();

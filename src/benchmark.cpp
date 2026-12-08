@@ -3,15 +3,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <locale>
+#include <sstream>
 #include <vector>
 
 namespace crossfeed {
 
-static bool json_mode = false;
-
-static void bench_rate(float rate, size_t frames, bool decay, bool changes, bool comparing = false) {
+static void bench_rate(float rate, size_t frames, bool decay, bool changes, bool comparing, bool json_mode) {
     CrossfeedDSP dsp;
     dsp.set_params(rate, -10.0f, 700.0f, true);
     std::vector<float> in(frames * 2, 0.0f), out(in.size());
@@ -42,33 +43,44 @@ static void bench_rate(float rate, size_t frames, bool decay, bool changes, bool
     }
     if (json_mode) {
         // The gate metric: steady-state mean at 48 kHz / 256 frames.
-        if (!decay && !changes && !comparing && rate == 48000.f && frames == 256)
-            std::cout << "{\"steady_us_48k_256\":" << elapsed / blocks * 1e6 << "}\n";
+        if (!decay && !changes && !comparing && rate == 48000.f && frames == 256) {
+            std::ostringstream ss;
+            ss.imbue(std::locale::classic());
+            ss << "{\"steady_us_48k_256\":" << (elapsed / blocks * 1e6) << "}\n";
+            std::cout << ss.str();
+        }
         return;
     }
-    std::cout << std::fixed << std::setprecision(0) << "  " << rate << " Hz, " << frames
-              << " frames, " << (comparing ? "compare" : decay ? "decay  " : changes ? "changes" : "steady ")
-              << std::setprecision(2) << ": mean " << elapsed / blocks * 1e6
-              << " us, max observed " << worst * 1e6 << " us, "
-              << (elapsed / blocks) / (frames / rate) * 100.0 << "% of quantum on average\n";
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    ss << std::fixed << std::setprecision(0) << "  " << rate << " Hz, " << frames
+       << " frames, " << (comparing ? "compare" : decay ? "decay  " : changes ? "changes" : "steady ")
+       << std::setprecision(2) << ": mean " << elapsed / blocks * 1e6
+       << " us, max observed " << worst * 1e6 << " us, "
+       << (elapsed / blocks) / (frames / rate) * 100.0 << "% of quantum on average\n";
+    std::cout << ss.str();
 }
 
 void run_benchmark(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--json") json_mode = true;
+    bool json_mode = false;
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i] && std::strcmp(argv[i], "--json") == 0) json_mode = true;
+        }
+    }
     if (json_mode) {
         // Gate metric only; identical measurement loop to the human report.
-        const size_t frames = 256;
-        bench_rate(48000.f, frames, false, false);
+        constexpr size_t frames = 256;
+        bench_rate(48000.f, frames, false, false, false, true);
         return;
     }
     std::cout << "Crossfeed DSP callback computation benchmark\n";
     for (float rate : {44100.f, 48000.f, 96000.f, 192000.f}) {
         const size_t frames = rate >= 192000 ? 1024 : rate >= 96000 ? 512 : 256;
-        bench_rate(rate, frames, false, false);
-        bench_rate(rate, frames, true, false);
-        bench_rate(rate, frames, false, true);
-        bench_rate(rate, frames, false, false, true);
+        bench_rate(rate, frames, false, false, false, false);
+        bench_rate(rate, frames, true, false, false, false);
+        bench_rate(rate, frames, false, true, false, false);
+        bench_rate(rate, frames, false, false, true, false);
     }
     std::cout << "These are offline processing times, not graph/device latency or a guarantee against xruns.\n";
 }

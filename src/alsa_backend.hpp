@@ -26,6 +26,7 @@ public:
 
     std::string get_backend_name() const override { return "ALSA Direct PCM"; }
     std::string get_active_target() const override { return out_device_; }
+    std::string get_requested_target() const override { return requested_target_; }
     uint32_t get_sample_rate() const override { return sample_rate_; }
     uint32_t get_buffer_frames() const override { return buffer_frames_; }
     bool is_running() const override { return running_.load(); }
@@ -37,6 +38,7 @@ private:
     void cleanup();
 
     CrossfeedDSP* dsp_ = nullptr;
+    std::string requested_target_ = "auto";
     std::string capture_device_ = "default";
     std::string in_device_ = "default";
     std::string out_device_ = "default";

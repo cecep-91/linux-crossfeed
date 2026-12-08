@@ -1,7 +1,7 @@
 <div align="center">
   <img src="data/crossfeed.svg" width="96" height="96" alt="Crossfeed logo" />
   <h1>Crossfeed</h1>
-  <p><strong>Headphone crossfeed for Linux, with a native GTK interface and an interactive response graph.</strong></p>
+  <p><strong>Headphone crossfeed for Linux, with a theme-native GTK3 interface and an interactive response graph.</strong></p>
   <p>
     <a href="https://github.com/cecep-91/linux-crossfeed/releases/latest"><img src="https://img.shields.io/github/v/release/cecep-91/linux-crossfeed?color=blue&label=Release" alt="Latest release" /></a>
     <a href="https://github.com/cecep-91/linux-crossfeed/actions/workflows/ci.yml"><img src="https://github.com/cecep-91/linux-crossfeed/actions/workflows/ci.yml/badge.svg?branch=development" alt="CI status" /></a>
@@ -12,43 +12,41 @@
   <p><a href="#install">Install</a> · <a href="#using-the-gui">GUI</a> · <a href="#command-line">CLI</a> · <a href="#processing-and-presets">DSP and presets</a> · <a href="#development">Development</a></p>
 </div>
 
-Crossfeed blends a filtered portion of each stereo channel into the opposite ear, reducing extreme left/right separation in headphone listening. One C++17 executable provides the audio engine, GTK3 controls, tray menu, and CLI, with PipeWire, PulseAudio, and ALSA backends.
+**Crossfeed** blends a filtered portion of each stereo channel into the opposite ear using an acoustic 1st-order complementary filter, reducing extreme left/right separation in headphone listening while keeping centered mono vocals and bass flat at `0.00 dB`. One standalone C++17 executable provides the real-time audio engine, GTK3 interface, system tray menu, and CLI, with native PipeWire, PulseAudio, and ALSA backends.
 
-**Crossfeed** blends a filtered portion of each stereo channel into the opposite ear using an acoustic 1st-order complementary filter, reducing extreme left/right separation in headphone listening without hollowing out the center image. One C++17 executable provides the audio engine, GTK3 controls, tray menu, and CLI, with PipeWire, PulseAudio, and ALSA backends.
-
-| Adwaita · light | Breeze · dark |
+| Adwaita · light | Adwaita · dark |
 | --- | --- |
-| [![Crossfeed with Adwaita, showing presets, the response graph, and tuning controls](data/screenshots/adwaita.png)](data/screenshots/adwaita.png) | [![Crossfeed with KDE's Breeze GTK theme in dark mode](data/screenshots/breeze-dark.png)](data/screenshots/breeze-dark.png) |
+| [![Crossfeed with Adwaita light, showing the preset identity header, steady-state transfer-response chart, and studio tuning tiles](data/screenshots/adwaita.png)](data/screenshots/adwaita.png) | [![Crossfeed with Adwaita dark, showing the preset identity header, steady-state transfer-response chart, and studio tuning tiles](data/screenshots/adwaita-dark.png)](data/screenshots/adwaita-dark.png) |
 
-Actual screenshots in disconnected preview mode. The interface was checked with Adwaita and Breeze in light/dark variants, plus HighContrast. Fonts, controls, and colors follow the active GTK theme; KDE styling uses the installed Breeze GTK theme.
+Actual screenshots captured from `./bin/crossfeed gui --preview` (`Adwaita` and `Adwaita:dark`). Scoped CSS uses only GTK3 semantic theme tokens (`@theme_bg_color`, `@theme_fg_color`, `@theme_base_color`, `@theme_selected_bg_color`, `@borders`), so fonts, widgets, and contrast adapt natively to any installed GTK3 theme—including Adwaita, KDE's Breeze GTK theme, and `HighContrast`.
 
 ## Install
 
 ### Release packages
 
-Download the package for your system from [GitHub Releases](https://github.com/cecep-91/linux-crossfeed/releases/latest). Release binaries are currently built for Linux **x86_64**. Run the appropriate command from the directory containing your download:
+Download the package for your distribution from [GitHub Releases](https://github.com/cecep-91/linux-crossfeed/releases/latest). Release binaries are built for Linux **x86_64**. Run the command matching your system from the download directory:
 
 ```sh
 # Debian / Ubuntu
-sudo apt install ./crossfeed_2.8.0-1_amd64.deb
+sudo apt install ./crossfeed_3.0.0-1_amd64.deb
 
 # Fedora
-sudo dnf install ./crossfeed-2.8.0-1.x86_64.rpm
+sudo dnf install ./crossfeed-3.0.0-1.x86_64.rpm
 
 # Void Linux: index the downloaded XBPS package as a local repository
-xbps-rindex -a ./crossfeed-2.8.0_1.x86_64.xbps
+xbps-rindex -a ./crossfeed-3.0.0_1.x86_64.xbps
 sudo xbps-install -R . crossfeed
 ```
 
-Packages install the binary under `/usr/bin`, along with a desktop launcher, icon, and license. On Fedora systems using rpm-ostree, the RPM can be layered with `rpm-ostree install ./crossfeed-2.8.0-1.x86_64.rpm`.
+Packages install `/usr/bin/crossfeed` along with a desktop launcher, scalable icon, and license. On Fedora systems using `rpm-ostree`, layer the RPM with `rpm-ostree install ./crossfeed-3.0.0-1.x86_64.rpm`.
 
-For a per-user installation, download and extract `pipewire-crossfeed-2.8.0-linux-x86_64.tar.gz`, then run `./install.sh` inside the extracted directory. It installs to `~/.local/bin` and `~/.local/share`; make sure `~/.local/bin` is on your shell's `PATH`. The user desktop launcher points directly to this installation, even if an older system package is also present.
+For a per-user installation without root privileges, extract `pipewire-crossfeed-3.0.0-linux-x86_64.tar.gz` and run `./install.sh` inside the extracted folder. It installs to `~/.local/bin` and `~/.local/share`; ensure `~/.local/bin` is on your `PATH`. The generated user desktop entry points directly to `~/.local/bin/crossfeed`, taking precedence over any older system package.
 
-The binary links to GTK3, Ayatana AppIndicator, and the audio-backend libraries; the tarball is not a static build. Native PipeWire routing also uses `pw-link` and `pactl`, including a reachable PulseAudio-compatible server to create the virtual sink.
+The binary links dynamically against GTK3, Ayatana AppIndicator, and the audio-backend libraries. Native PipeWire routing inspects the graph via `pw-dump` and manages links and the virtual sink with `pw-link` and `pactl` (requiring a reachable PulseAudio-compatible server interface such as `pipewire-pulse`).
 
 ### Build from source
 
-You need a C++17 compiler, Make, pkg-config, and the development headers for the linked libraries.
+You need a C++17 compiler, GNU Make, `pkg-config`, and development headers for PipeWire, PulseAudio, ALSA, GTK3, and Ayatana AppIndicator:
 
 | Distribution | Build dependencies |
 | --- | --- |
@@ -64,198 +62,233 @@ make -j"$(nproc)"
 ./install.sh
 ```
 
-`./install.sh` performs a per-user installation without sudo. To remove it, run `./install.sh --uninstall` from a source checkout or extracted release. Saved preferences are preserved. For a system package, use your package manager to uninstall it.
+`./install.sh` performs a per-user installation without `sudo`. Remove it anytime with `./install.sh --uninstall` (saved preferences in `~/.config/pipewire-crossfeed/` are preserved). For a system package, uninstall through your package manager.
 
 ## Quick start
 
 ```sh
-crossfeed                   # Open the GUI; start the engine if needed
+crossfeed                   # Open the GUI; starts the engine if needed
 crossfeed gui --preview     # Explore the interface without touching audio
-crossfeed preset meier      # Apply the Meier preset, or save it if stopped
-crossfeed status            # Show engine settings and routing
+crossfeed preset meier      # Apply the Jan Meier preset, or save it if stopped
+crossfeed status            # Show engine settings, limiter state, and routing
 ```
 
-Normal GUI/engine operation changes audio routing to feed the crossfeed processor. Preview mode starts no engine, contacts no engine IPC endpoint, creates no tray icon, and saves no settings. Its controls are interactive; close the preview window to exit. Before installing, use `./bin/crossfeed gui --preview` from the source directory.
+Normal GUI and engine operation routes system playback through the crossfeed processor. Disconnected preview mode (`crossfeed gui --preview`) starts no engine, contacts no IPC socket, creates no system tray icon, changes no audio routing, and writes no configuration or preset files; close the window to exit. Before installing, run `./bin/crossfeed gui --preview` from the build checkout.
 
 ## Using the GUI
 
-- **Crossfeed switch:** turn crossfeed on or bypass to the original audio. Controls remain available while bypassed; shared preamp volume and safety limiting stay active on both paths.
-- **Tune tab:** adjust **Blend** (`-30` to `-3 dB` DC channel separation), **Crossover** (`200` to `2000 Hz` low-pass rolloff), and optional **Extra Delay** (`0` to `500 µs`). Spin boxes provide numeric entry; double-click a slider or drag the crossover marker directly on the frequency response graph.
-- **Presets tab:** choose **Jan Meier**, **Chu Moy**, **Bauer BS2B**, **Linkwitz**, **Studio 30°**, or **JM-1 Diffuse**, with non-destructive hover/focus response curve previews.
-- **Saved tab:** save, recall, rename, duplicate, delete, import, or export `.crossfeed` presets (portable v3 format, backward-compatible with v1/v2 preset files).
-- **Optional comparison tools:** enable **Menu → A/B Audition Tools** (hidden by default) to reveal Original / With Crossfeed toggling, session **A/B slots**, **Preamp** trim, the **Lookahead Limiter**, and **Input/Output Stereo Meters** (sample-peak + 24 dB/s envelope with clip holds and true-peak / GR readouts).
-- **Output and buffer/quantum:** inspect the selected device, backend, negotiated rate, and block size. Block duration is not total audio latency.
+- **Crossfeed switch (`Ctrl+B`):** toggle between active crossfeed processing and bypassed original audio. Tuning controls remain interactive while bypassed, and shared **Output volume** (`preamp_db`) plus the **Safety limiter** apply identically to both paths.
+- **Preset identity & transfer-response card:** displays the active preset title, a quick preset selector combo box, a live lineage badge (`Factory preset`, `Saved preset`, or `Modified · <Origin>` when a control is adjusted away from its starting preset), an active mode pill (`Pure 1st-Order · Flat Mono`, `Delayed · +<N> µs`, `Bypassed · Original`, or `Passthrough · Dry`, plus `· Limiter` when limiting is enabled), a one-click reset button (`Ctrl+R`), and the recessed steady-state filter frequency-response chart.
+- **Workspaces (`Tune` / `Presets` / `Saved`, `Alt+1`…`Alt+3`):** switch views cleanly without altering audio:
+  - **Tune (`Alt+1`):** adjust **Crossfeed blend** (`-30.0` to `-3.0 dB` low-band L/R separation), **Crossover** (`200` to `2000 Hz` head-shadow cutoff), and **Extra delay** (`0` to `500 µs` cross-ear time shift) via sliders, `−` / `+` fine-step buttons, or direct numeric entry. Double-click any slider to reset its default value, drag the `fc` crossover handle directly on the chart, or expand **Acoustic guide · how the 3 controls interact**.
+  - **Presets (`Alt+2`):** choose **Jan Meier**, **Chu Moy**, **Bauer BS2B**, **Linkwitz**, **Studio 30°**, or **JM-1 Diffuse**. Hovering or keyboard-focusing any card overlays a non-destructive preview curve on the response graph before you apply it.
+  - **Saved (`Alt+3`):** recall or save personal presets (**Use preset**, **Save current…**) and open **More…** for file-management actions (**Rename selected…**, **Duplicate selected…**, **Delete selected…**, **Import file…**, **Export selected…**) using portable `.crossfeed` v3 files (backward-compatible with v1 and v2 preset files).
+- **Menu routing & desktop options (☰):** switch **Output Device** (`Auto` smart hotplug or a specific hardware sink), manage per-stream PipeWire routing under **Applications** (uncheck individual apps to bypass crossfeed, or click **Route All Streams (Whole System)**), toggle **Start with the desktop** (XDG autostart), or enable **Show comparison tools**.
+- **Status & actions strip:** inspect live state (`Active`, `Original audio`, `Passthrough`, `Waiting for output`, `Reconnecting`), active target sink, backend, reported path latency / block duration (`frames @ kHz` — block duration is not total hardware latency), and quick **Restart** / **Stop** engine controls.
 
-Presets wrap and tuning controls move into one column on smaller windows. Scrolling over sliders or spin boxes scrolls the view instead of changing their values.
+Preset cards and studio tiles reflow into a single column at compact window widths (`520 px`), and mouse-wheel scrolling over sliders or spin buttons scrolls the page instead of accidentally altering filter values.
 
-### Compare cleanly with A/B audition tools
+### Compare cleanly with level-matched audition tools
 
-1. Open the app menu (☰) and enable **A/B Audition Tools**. The card is hidden by default; this GUI-only preference is remembered in `gui.ini` beside engine settings. Preview mode keeps the choice temporary.
-2. Choose **Original audio** or **With crossfeed**. Both share the configured **Preamp** and **Lookahead Limiter**, so level adjustments and bypass transitions remain click-free and comparable.
-3. Expand **A / B Comparison Slots (Session)** to store **A** and **B** snapshots (including level, frequency, delay, preamp, and limiter) and switch seamlessly with `20 ms` crossfades.
+1. Open the main menu (**☰**) and enable **Show comparison tools** to reveal the **Hear the difference** card. It is hidden by default and remembered as a GUI-only preference in `gui.ini` alongside `state.json` (preview mode never persists it, and window/tray `show_all` calls preserve its hidden state).
+2. Switch between **Original audio** and **With crossfeed**. Both mutually exclusive options share the active **Output volume** and **Safety limiter**, keeping bypass transitions smoothed (`20 ms` crossfade) and gain-matched without automatic loudness measurement waits.
+3. Expand **A/B Quick Slots** to store session snapshots in **Slot A** and **Slot B** (**Save current as A/B** / **Replace A/B with current**) and audition them with **Listen to A** / **Listen to B** while overlaying the alternate slot's curve on the response chart.
 
-![Optional comparison tools showing shared preamp and meters](data/screenshots/listening.png)
+![Hear the difference comparison card showing Original audio / With crossfeed, A/B Quick Slots, L/R peak meters, Output volume, and Safety limiter](data/screenshots/listening.png)
 
-Because the complementary filter sums `D(z) + C(z) = 1`, `delay = 0 µs` produces a flat `0.00 dB` mono response across the entire spectrum, while the low-pass filter naturally provides realistic low-frequency interaural time delay (~255–345 µs at `100 Hz`) without adding mid-band comb notches.
+Because the complementary filter satisfies `D(z) + C(z) = 1` at `0 µs` extra delay, centered mono content stays flat at `0.00 dB` across the entire audible band while the 1st-order low-pass filter contributes natural low-frequency interaural group delay (`~255–345 µs` at `100 Hz`) without mid-band comb notches.
 
-Expand **Volume, Limiter & Meters** inside the optional card for **Preamp** (`-12` to `+12 dB`), **Safety Limiter**, and L/R peak/envelope meters with clip holds until **Reset Peaks**. Both inter-sample true peak (`4x` Catmull-Rom) and block sample peak are monitored continuously.
+Expand **Volume & meters** inside **Hear the difference** for:
+- **Input · peak** and **Output · peak** dual horizontal `L`/`R` stereo meters (`-60` to `0 dBFS`) with `24 dB/s` decaying peak-hold envelopes, continuous `4×` Catmull-Rom inter-sample true-peak monitoring, clip/non-finite fault latches, and **Clear peak readings**.
+- **Output volume** (`-24.0` to `+12.0 dB` shared preamp) and **Safety limiter (-0.1 dBFS lookahead ceiling)** (`5 ms` stereo-linked `4×` true-peak brickwall lookahead limiter with live gain-reduction readout).
 
-User presets include filter settings, preamp, and limiter state, and are stored in `presets.crossfeed` beside `state.json`. Export writes the selected preset; import validates the complete file and deduplicates names. The portable text format is limited to 128 presets and 64 KiB and saved atomically. Preview-mode presets are temporary and import/export is disabled.
+Saved user presets store blend, crossover, extra delay, output volume, and safety limiter state in `presets.crossfeed` beside `state.json`. The portable text format is bounded to `128` presets and `64 KiB`, validates complete files before applying imports, deduplicates colliding names, and writes atomically. In `--preview` mode, preset edits stay in memory and file import/export is disabled.
 
 ### Reading the graph
 
 | Trace | Meaning |
 | --- | --- |
-| **Solid — Mono (L + R)** | Direct + crossfeed: the response to identical left and right inputs (`0.00 dB` flat at `delay = 0 µs`) |
-| **Dashed — Side (L − R)** | Direct − crossfeed: the response to opposite-polarity left and right inputs (crossfeed narrowing at low frequencies) |
+| **Solid — `Mono sum · L + R`** | Direct + crossfeed transfer response to identical left and right inputs (`0.00 dB` flat when `Extra delay = 0 µs`) |
+| **Dashed — `Side diff · L − R`** | Direct − crossfeed transfer response to opposite-polarity inputs (low-frequency stereo narrowing) |
+| **Dashed accent overlay** | Non-destructive candidate curve when hovering/focusing a preset card or comparing stored **Slot A** / **Slot B** |
 
-The graph is a **calculated steady-state filter response**, not a live spectrum analyzer. It updates with sliders, presets, delay, bypass, preamp, and reported sample rate, using the DSP's exact 1st-order coefficients and fractional delay model. Dry/bypass displays a flat response at the active preamp gain. At lower sample rates, the graph stops below Nyquist.
+The recessed chart plots a **calculated steady-state filter frequency response** (never a live audio spectrum analyzer), reusing coefficients prepared by a dedicated GUI-owned `CrossfeedDSP` model including exact fractional cross-ear delay and shared output volume. It features a bold `0 dB` unity reference, shaded low-frequency blend envelope, draggable `fc` crossover handle (`Drag fc ↔`), and pointer/keyboard crosshair HUD readouts (`Hz`, Mono dB, Side dB, phase `Δθ`, and group delay `µs`). Bypass plots a flat line at the active `Output volume` gain, and low sample rates cap the frequency axis below Nyquist.
 
 ### Keyboard and tray controls
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+B` | Toggle bypass |
-| `Ctrl+1` … `Ctrl+6` | Select a preset |
-| `Ctrl+R` | Reset to defaults |
-| `Esc` / `Ctrl+W` | Hide the normal GUI window; exit in preview mode |
-| `Ctrl+Q` | Quit the GUI and request engine shutdown |
+| `Ctrl+B` (or `Space` unfocused) | Toggle crossfeed / original audio bypass |
+| `Ctrl+1` … `Ctrl+6` | Apply factory presets 1–6 (**Jan Meier** through **JM-1 Diffuse**) |
+| `Alt+1` / `Alt+2` / `Alt+3` | Switch between **Tune**, **Presets**, and **Saved** workspaces |
+| `Left` / `Right` (chart focused) | Inspect frequency response in `1/12`-octave steps (`Ctrl+Left` / `Ctrl+Right` for `1/3` octave; `Home` / `End` for bounds) |
+| `Shift+Left` / `Shift+Right` (chart focused) | Nudge crossover frequency `fc` by `±10 Hz` (`Ctrl+Shift+Left` / `Ctrl+Shift+Right` for `±50 Hz`) |
+| `Ctrl+R` | Reset filter controls to **Jan Meier** factory defaults |
+| `Esc` / `Ctrl+W` | Hide the GUI window to the system tray (exits in `--preview` mode) |
+| `Ctrl+Q` | Quit the GUI (and stop the engine unless managed by `systemd --user`) |
 
-In normal mode, closing the window hides it while the engine continues running. Open Crossfeed again to show it. Where the desktop supports tray indicators, the tray menu also provides bypass, presets, engine start/stop, and Quit.
+In normal mode, closing the window hides it so audio keeps playing seamlessly; launch `crossfeed` again or use **Show Window** from the tray indicator to bring it back. Where the desktop supports StatusNotifier / AppIndicator tray icons, the tray menu also provides live status, **Bypass Filter** / **Enable Filter**, **Presets**, **Check for Updates...**, **Start Engine** / **Stop Engine**, and **Quit Crossfeed**.
 
 ## Command line
 
-The same executable provides engine control without opening the GUI:
+The same `crossfeed` binary manages the background engine, routing, presets, A/B comparisons, and benchmarks without opening the GUI:
 
 ```sh
-# Engine and status
+# Engine lifecycle, systemd user unit, and status
 crossfeed start
+crossfeed status
 crossfeed status --json
-crossfeed stop
 crossfeed restart
+crossfeed stop
+crossfeed install-service       # Install & enable ~/.config/systemd/user/crossfeed.service
+crossfeed uninstall-service
 
-# Bypass
+# Bypass control
 crossfeed toggle
 crossfeed on
-crossfeed off
+crossfeed off                   # Bypass filtering (shared output volume still applies)
 
-# Presets and tuning
+# Factory and saved user presets + live parameter tuning
 crossfeed presets
-crossfeed preset meier
+crossfeed preset meier          # Accepts ID, display name, or unambiguous prefix (e.g. jm1)
+crossfeed preset "My preset"    # Exact name from ~/.config/pipewire-crossfeed/presets.crossfeed
 crossfeed set --level -9.5 --freq 650 --delay 0
-crossfeed set --preamp -3 --limiter 1
-crossfeed preset "My preset"  # Exact name from the saved preset library
+crossfeed set --preamp -3.0 --limiter 1 --enabled 1
 
-# Optional A/B listening (engine must be running)
+# Output device selection and per-application PipeWire routing
+crossfeed sinks
+crossfeed sinks --json
+crossfeed target auto           # Or a sink name from `crossfeed sinks`
+crossfeed apps                  # List routed playback streams and exclusion status
+crossfeed exclude Firefox       # Route an application directly around crossfeed
+crossfeed include Firefox       # Route an application through crossfeed again
+
+# Session A/B listening slots and telemetry peak holds (engine must be running)
 crossfeed ab store a
-crossfeed preset chumoy
+crossfeed preset linkwitz
 crossfeed ab store b
-crossfeed status --json      # Includes A/B slots and peak holds
 crossfeed ab a
 crossfeed ab b
-crossfeed ab dry             # Follows active preamp and limiter setting
-crossfeed meters reset
+crossfeed ab dry                # Dry audio with shared --preamp and --limiter
+crossfeed meters reset          # Clear held peaks and clip/fault indicators
 
-# Offline computation benchmark and command reference
+# Offline DSP benchmark, self-updater, and help
 crossfeed bench
+crossfeed check-update          # Supports --json
+crossfeed upgrade               # Alias: update (supports --json and --force)
+crossfeed --version
 crossfeed help
 ```
 
-To run in the foreground, stop any background engine first, then use `crossfeed run --backend pipewire`. Backend choices are `auto`, `pipewire`, `pulse`, and `alsa` (experimental — see below). Use `--target` to select an output, `--rate` for the requested sample rate, and `--buffer` for the requested block size. PipeWire reports its negotiated rate and quantum.
+To run the engine in the foreground (for debugging or custom supervises), stop any running instance first and invoke `crossfeed run`:
 
-**The ALSA backend is experimental.** Raw ALSA has no system-mix monitor: capturing from `default` is usually a microphone, not what your applications play. To process system audio, load the `snd-aloop` kernel module, have applications play to `hw:Loopback,1,0`, and run `crossfeed run --backend alsa --alsa-in hw:Loopback,1,1 --target <your-output>`. The engine refuses to start when capture and playback negotiate different rates (it will not pitch-shift), and no latency claims apply to this path.
+```sh
+crossfeed run --backend pipewire --target auto --level -9.5 --freq 650 --delay 0 \
+              --preamp 0.0 --limiter 0 --rate 48000 --buffer 256 --enabled
+```
 
-Settings are saved under `$XDG_CONFIG_HOME/pipewire-crossfeed/state.json`, or `~/.config/pipewire-crossfeed/state.json` when `XDG_CONFIG_HOME` is unset.
+Supported `--backend` choices are `auto` (default), `pipewire`, `pulse`, and `alsa` (experimental; add `--alsa-in <device>`). `start` and `restart` accept the same run flags (`--backend`, `--target`, `--alsa-in`, `--level`, `--freq`, `--delay`, `--preamp`, `--limiter`, `--rate`, `--buffer`, `--bypass`, `--enabled`). PipeWire reports its negotiated graph sample rate and quantum in `crossfeed status`.
+
+**The ALSA backend is experimental.** Raw ALSA has no system-mix monitor: capturing from `default` usually records a microphone rather than application playback. To process system audio over raw ALSA, load the `snd-aloop` kernel module, point applications at `hw:Loopback,1,0`, and run `crossfeed run --backend alsa --alsa-in hw:Loopback,1,1 --target <your-output>`. Startup fails cleanly if capture and playback negotiate mismatched sample rates (it will never pitch-shift), and no latency guarantees apply to this path.
+
+Engine settings persist in `$XDG_CONFIG_HOME/pipewire-crossfeed/state.json` (or `~/.config/pipewire-crossfeed/state.json`), GUI display preferences in `gui.ini`, and user presets in `presets.crossfeed`.
 
 ## Processing and presets
 
-All backends process stereo float32 PCM through a complementary 1st-order network:
+All backends process stereo `float32` PCM through a unified 1st-order complementary crossfeed network:
 
-- `g = 10^(level_db / 20)`, `k = g / (1 + g)` so DC inter-channel separation equals `|level_db|` cleanly across the full `-30` to `-3 dB` range with zero bass inversion.
-- **Direct path:** `D(z) = 1 - k * L1(z)` (matched complementary high-shelf boost on mids/highs above cutoff).
-- **Cross-ear path:** `C(z) = k * L1(z) * z^-delay` (1st-order bilinear low-pass at `freq_hz`, plus optional sub-sample cubic/linear fractional delay `0–500 µs`).
-- **Output stage:** shared `preamp_db` gain and optional stereo-linked 4x oversampled lookahead limiter (`-0.1 dBFS` ceiling), applied identically to processed and bypassed audio.
+- Given blend `level_db` (`-30.0` to `-3.0 dB`), `g = 10^(level_db / 20)` and `k = g / (1 + g)`, yielding exact `|level_db|` DC inter-channel separation without bass buildup or phase inversion.
+- **Direct path:** `D(z) = 1 − k · L1(z)` (matched complementary high-shelf lift above `freq_hz`).
+- **Cross-ear path:** `C(z) = k · L1(z) · z^(−delay)` (1st-order bilinear low-pass `L1(z)` at `freq_hz` `200–2000 Hz`, followed by optional Catmull-Rom cubic / linear sub-sample fractional delay `0–500 µs`).
+- **Shared output stage:** `preamp_db` (`-24.0` to `+12.0 dB`) and an optional `5 ms` stereo-linked `4×` Catmull-Rom inter-sample true-peak lookahead limiter (`-0.1 dBFS` ceiling, `80 ms` release), applied identically to processed and bypassed audio.
 
-Preset names acknowledge familiar crossfeed designs (adapted cleanly to the complementary filter model).
+Factory presets adapt classic crossfeed voicings and studio targets to the complementary model:
 
-| Preset / CLI ID | Blend (`level_db`) | Crossover (`freq_hz`) | Extra Delay (`delay_us`) |
-| --- | --- | --- | --- |
-| Jan Meier / `meier` | −9.5 dB | 650 Hz | 0 µs |
-| Chu Moy / `chumoy` | −6.0 dB | 700 Hz | 0 µs |
-| Bauer BS2B / `bs2b` | −4.5 dB | 700 Hz | 0 µs |
-| Linkwitz / `linkwitz` | −7.0 dB | 1200 Hz | 70 µs |
-| Studio 30° / `studio` | −8.0 dB | 850 Hz | 0 µs |
-| JM-1 Diffuse / `jm1` | −10.0 dB | 750 Hz | 0 µs |
+| Preset / CLI ID | Blend (`level_db`) | Crossover (`freq_hz`) | Extra delay (`delay_us`) | Mono at DC |
+| --- | --- | --- | --- | --- |
+| Jan Meier / `meier` | −9.5 dB | 650 Hz | 0 µs | 0.00 dB |
+| Chu Moy / `chumoy` | −6.0 dB | 700 Hz | 0 µs | 0.00 dB |
+| Bauer BS2B / `bs2b` | −4.5 dB | 700 Hz | 0 µs | 0.00 dB |
+| Linkwitz / `linkwitz` | −7.0 dB | 1200 Hz | 70 µs | 0.00 dB |
+| Studio 30° / `studio` | −8.0 dB | 850 Hz | 0 µs | 0.00 dB |
+| JM-1 Diffuse / `jm1` | −10.0 dB | 750 Hz | 0 µs | 0.00 dB |
 
 ### Real-time behavior and limits
 
-- Audio processing uses fixed storage and ownership-based parameter snapshots. Control writers may lock; the audio callback does not take that mutex or compute filter coefficients.
-- Ordinary parameter, mode, and bypass changes crossfade over **20 ms**. Delay changes also ramp. Initial processing and explicit resets apply immediately.
-- Supported rates are **8–192 kHz**. Cutoffs are capped at **45% of sample rate**, and non-finite control values are rejected.
-- PipeWire prepares changed-rate coefficients on its control loop. Audio uses dry passthrough until a matching snapshot is available, then fades processing in. Clock changes can still be audible.
-- Coefficients use double intermediates, with float storage and states. Processing scopes denormal handling on x86 SSE2 and AArch64; global `-ffast-math` is not used.
-- Routing restoration is best effort. Removed devices/ports and simultaneous routing edits need care. PulseAudio's blocking simple API can delay shutdown until I/O returns.
-- The ALSA backend is experimental: raw ALSA offers no system-mix monitor. Capturing `default` is usually a microphone; use the `snd-aloop` kernel module (`--alsa-in hw:Loopback,1,1` with applications playing to `hw:Loopback,1,0`) or a PipeWire/PulseAudio backend. Mismatched capture/playback rates fail startup instead of pitch-shifting.
+- **Lock-free ownership:** `CrossfeedDSP` uses fixed storage and three distinct parameter-snapshot owners (serialized control writer, atomic acquire/release exchange slot, and single audio-thread reader), plus a separate inverse triple buffer for meter telemetry. The audio callback never allocates memory, locks a mutex, logs, spawns subprocesses, or runs coefficient trigonometry.
+- **Smoothed transitions:** ordinary parameter, preset, A/B slot, preamp, limiter, and bypass changes crossfade two preallocated filter engines over **20 ms** while ramping delay per sample. Bypass and lookahead-limiter rings stay warm; startup and explicit `reset()` adopt target settings immediately.
+- **Sample-rate safety:** supported rates are **8–192 kHz**. Cutoffs clamp to at most **45% of sample rate** (preserving the requested user cutoff when returning to higher rates), and non-finite control values (`NaN`, `±Inf`) are rejected without mutating state. Non-finite input audio samples are silenced and trigger clean filter-state recovery on the next block.
+- **Asynchronous PipeWire rate preparation:** the PipeWire audio callback posts observed sample-rate changes atomically; a `5 ms` main-loop control timer prepares matching coefficients. Unsupported or not-yet-prepared rates use unscaled dry passthrough, then fade in smoothly once valid coefficients arrive.
+- **Numeric environment:** filter coefficients compute in `double` and store as `float` with `float` state variables. Audio blocks scope denormal flushing (`FTZ`/`DAZ` on x86 SSE2, `FZ` on AArch64) and restore the caller's floating-point environment on exit; global `-ffast-math` is intentionally absent.
+- **IPC & lifecycle bounds:** the Unix control socket (`0600` permissions, `SO_PEERCRED` UID verification) uses a single-threaded multiplexed `poll()` + `eventfd` loop supporting concurrent non-blocking clients with `500 ms` deadlines and `4 KiB` frame limits. `SIGINT`/`SIGTERM` are consumed deterministically via `signalfd`. PulseAudio's blocking simple API can still delay cancellation while blocked in server I/O, and external graph restoration remains best-effort if devices disappear mid-session.
 
-See [the DSP implementation](src/dsp.cpp), [parameter ownership](src/dsp.hpp), and [the graph model](src/response.hpp) for details.
+See [src/dsp.cpp](src/dsp.cpp), [src/dsp.hpp](src/dsp.hpp), and [src/response.hpp](src/response.hpp) for implementation details.
 
 ## Updating
 
-For a per-user installation:
+For a per-user or source-checkout installation:
 
 ```sh
 crossfeed check-update
 crossfeed upgrade
 ```
 
-The GUI's menu also has **Check for Updates…** and an upgrade action. The updater uses a source checkout when available, otherwise a release tarball, and installs under `~/.local`. It restarts an engine that was running; this can interrupt playback. Reopen the GUI after upgrading to use the new interface.
-
-From a source checkout, `make update` or `./install.sh --update` runs the updater. For a package-managed installation, install the newer release package with your package manager to keep that installation under package-manager control.
+You can also check and apply updates from **Menu → Check for Updates...** in the GUI, or run `make update` / `./install.sh --update` from a source checkout. Release tarball upgrades verify `SHA256SUMS` before stopping a running engine or replacing files under `~/.local`, and the GUI surfaces a non-disruptive **Restart Now** banner whenever the on-disk executable changes. For distribution packages (`.deb`, `.rpm`, `.xbps`), upgrade with your system package manager so package ownership stays consistent.
 
 ## Development
 
-```sh
-make -j4
-make test test-rt test-routing test-cli
-make test-sanitize
-make test-tsan
-make bench
+The `Makefile` tracks standard, ASan/UBSan, and ThreadSanitizer object trees separately under `build/{std,asan,tsan}/` with `-MMD -MP` header dependency generation and per-translation-unit external library flags—so core DSP, IPC, protocol, listening, and transfer-response tests build without GTK or audio-server headers:
 
-# GTK interaction checks on a private virtual display (requires Xvfb)
-GTK_THEME=Adwaita xvfb-run -a make test-gui
-GTK_THEME=Adwaita:dark xvfb-run -a make test-gui
+```sh
+make -j"$(nproc)"
+make test-all                   # Full unit, RT, ASan/UBSan, TSan, CLI, routing, E2E, headless GUI, and preview suite
+make bench                      # Offline callback throughput benchmark
+make test-perf                  # Steady-state DSP throughput regression gate
 ```
 
-| Check | Coverage |
+```sh
+# Individual verification suites
+make test test-rt test-cli test-routing test-e2e
+make test-sanitize test-routing-sanitize
+make test-tsan test-routing-tsan
+REQUIRE_XVFB=1 make test-gui-headless
+REQUIRE_XVFB=1 make test-gui-sanitize
+make preview
+```
+
+| Target | Coverage |
 | --- | --- |
-| `make test` | DSP/IPC regressions, graph-model agreement, shared dry/processed output trim, preset serialization, peak holds, and concurrent telemetry |
-| `make test-rt` | Instrumented processing checks for C++ allocations and pthread mutex locks |
-| `make test-cli` | Saved user-preset recall and listening commands against an isolated fake engine |
-| `make test-routing` | Native startup failure with fake routing commands and an isolated runtime directory |
-| `make test-sanitize` | Address, undefined-behavior, float-cast-overflow, and leak checks |
-| `make test-tsan` | DSP and IPC thread-race checks |
-| `make test-gui` | Actual GTK controls in disconnected preview mode: switches, graph updates, presets, rate bounds, narrow layout, and stopped state |
-| `make bench` | Offline callback computation time for steady input, decaying silence, parameter changes, A/B recalls, and bypass |
+| `make test-all` | Runs `test`, `test-rt`, `test-sanitize`, `test-tsan`, `test-cli`, `test-routing`, `test-e2e`, `test-gui-headless`, and `preview` |
+| `make test` | Core unit suites (`test_dsp`, `test_ipc`, `test_response`, `test_listening`, `test_protocol`): complementary transfer curves, impulse agreement across `8–192 kHz`, shared preamp/limiter parity, `4×` true-peak & envelope metering, `.crossfeed` v1/v2/v3 serialization, and multiplexed IPC framing |
+| `make test-rt` | Linker-wrapped real-time processing audit verifying zero heap allocations (`operator new`) and zero `pthread_mutex_lock` calls |
+| `make test-cli` | CLI preset recall, listening/A/B commands, service unit generation, untrusted-CWD guard, and `SHA256SUMS` updater rejection against an isolated fake engine |
+| `make test-routing` | Native PipeWire startup rollback, hotplug sink scoring/recovery, per-app exclusions, and PulseAudio stream safety using fake routing tools and isolated runtime dirs |
+| `make test-e2e` | [test/test_e2e_real_env.py](test/test_e2e_real_env.py): hermetically isolated real-environment **PipeWire + WirePlumber**, **PipeWire-Pulse**, and **ALSA** loopback E2E audio & routing tests (verifies before/after host `$XDG_RUNTIME_DIR` snapshots for zero host interference) |
+| `make test-sanitize` | Core DSP, IPC, response, listening, and protocol suites under AddressSanitizer, UndefinedBehaviorSanitizer, `float-cast-overflow`, and LeakSanitizer |
+| `make test-tsan` | Concurrent control publication, inverse triple-buffer telemetry, and multiplexed IPC race checks under ThreadSanitizer |
+| `make test-gui-headless` | Headless GTK3 widget, Cairo chart/DSP steady-state sweep agreement, preset `.crossfeed` dialog, `gui.ini` isolation, `520 px` narrow layout, and live `GuiBridge` + `IpcServer` round-trip tests in `Adwaita` and `Adwaita:dark` (`xvfb-run -a` with automatic direct `Xvfb -displayfd` fallback and isolated temp screenshot/config dirs) |
+| `make test-gui-sanitize` | Full headless GTK3 interaction suite compiled with ASan, UBSan, and `float-cast-overflow` (`ASAN_OPTIONS=detect_leaks=0` for GTK/fontconfig process caches) |
+| `make test-routing-sanitize` / `make test-routing-tsan` | Native PipeWire and PulseAudio routing drivers exercised under ASan/UBSan and ThreadSanitizer |
+| `make test-perf` | Offline DSP steady-state performance regression check (`test/check_perf.py`) against `crossfeed bench` |
+| `make preview` | Runs `bin/render_response` and `scripts/render-walkthrough.py` to embed measured 48 kHz impulse transfer data into the local HTML walkthrough |
 
-Listening tests verify that dry and processed paths share preamp and lookahead limiting across 8–192 kHz, exact `|level_db|` DC separation, flat `0.00 dB` mono sum at `0 µs`, planar/interleaved equivalence, smoothed transitions, A/B recall, rate fallback/recovery, graph agreement, clipping/true-peak metering, preset v1/v2/v3 compatibility, and concurrent control/telemetry. GUI tests verify the hidden-by-default menu option, preference persistence, preview isolation, linear meter ballistics, and narrow layouts.
+Override `GTK_THEME` (for example `GTK_THEME="Breeze Breeze-Dark HighContrast" make test-gui-headless`) to exercise additional installed GTK3 themes, or set `REQUIRE_XVFB=1` in CI so missing `xvfb-run` / `Xvfb` fails instead of skipping.
 
-Core tests do not require GTK development headers. IPC tests require local Unix socket permissions; routing tests require Python 3 and the full application build. Sanitizer targets need the compiler's matching runtime/development packages. GTK tests require a display or Xvfb and write screenshots to `/tmp/crossfeed-gui-preview`. Other installed themes can be tested with `GTK_THEME=Breeze`, `GTK_THEME=Breeze-Dark`, or `GTK_THEME=HighContrast`.
-
-CI runs the regression, sanitizer, and GTK light/dark checks, then exercises packages on Linux distributions. The graph and theme checks do not establish measured end-to-end latency, hotplug reliability, or subjective listening quality. Benchmark results describe computation time, not an xrun guarantee.
+[CI](.github/workflows/ci.yml) runs `shellcheck`, Python syntax checks, GCC and Clang builds, unit/RT/CLI/routing/isolated-E2E suites, headless light/dark GTK + ASan checks, ASan/UBSan and TSan suites, `make preview`, `make test-perf`, and package installation tests across Ubuntu, Fedora, and Void Linux containers. Offline benchmarks and virtual-display checks do not claim end-to-end hardware latency or xrun immunity.
 
 ### Build packages
 
 ```sh
-make deb       # Requires dpkg-deb
-make rpm       # Requires rpmbuild
-make xbps      # Requires xbps-create
-make pkg       # All three; outputs are written to dist/
+make deb       # Build Debian/Ubuntu .deb in dist/ (requires dpkg-deb)
+make rpm       # Build Fedora/RHEL .rpm in dist/ (requires rpmbuild)
+make xbps      # Build Void Linux .xbps in dist/ (requires xbps-create)
+make pkg       # Build all three package formats in dist/
 ```
 
-The [release workflow](.github/workflows/release.yml) builds Debian/RPM packages and a binary tarball on Ubuntu, and the XBPS package in a Void Linux container.
+The [release workflow](.github/workflows/release.yml) builds `.deb`, `.rpm`, `.xbps`, a binary `.tar.gz`, and `SHA256SUMS` automatically when a `v*` tag is pushed.
 
 ## Acknowledgments and license
 
-Crossfeed draws inspiration from Meier, Moy, Bauer, and Linkwitz complementary crossfeed networks. Thanks to the PipeWire, PulseAudio, ALSA, GTK, and Ayatana communities for the underlying audio and desktop infrastructure.
+Crossfeed draws inspiration from Jan Meier, Chu Moy, Bauer (`bs2b`), and Siegfried Linkwitz crossfeed designs. Thanks to the PipeWire, PulseAudio, ALSA, GTK, and Ayatana communities for the underlying Linux audio and desktop infrastructure.
 
 Released under the [MIT License](LICENSE).

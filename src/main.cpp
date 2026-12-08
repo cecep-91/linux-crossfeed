@@ -48,24 +48,53 @@ static bool parse_cli_float(const std::string& opt_name, const char* str_val, fl
 }
 
 static bool parse_cli_uint(const std::string& opt_name, const char* str_val, uint32_t& out_val) {
-    try {
-        size_t idx = 0;
-        std::string s(str_val);
-        if (s.find('-') != std::string::npos) {
-            std::cerr << "[crossfeed] Error: Invalid integer value for " << opt_name << ": '" << str_val << "'\n";
-            return false;
-        }
-        unsigned long v = std::stoul(str_val, &idx);
-        if (idx != s.length() || v > 0xFFFFFFFFUL) {
-            std::cerr << "[crossfeed] Error: Invalid integer value for " << opt_name << ": '" << str_val << "'\n";
-            return false;
-        }
-        out_val = static_cast<uint32_t>(v);
-        return true;
-    } catch (const std::exception&) {
-        std::cerr << "[crossfeed] Error: Invalid integer value for " << opt_name << ": '" << str_val << "'\n";
+    const std::string s(str_val ? str_val : "");
+    if (s.empty()) {
+        std::cerr << "[crossfeed] Error: Invalid integer value for " << opt_name << ": '" << s << "'\n";
         return false;
     }
+    uint64_t v = 0;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) {
+            std::cerr << "[crossfeed] Error: Invalid integer value for " << opt_name << ": '" << s << "'\n";
+            return false;
+        }
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+        if (v > 0xFFFFFFFFULL) {
+            std::cerr << "[crossfeed] Error: Invalid integer value for " << opt_name << ": '" << s << "'\n";
+            return false;
+        }
+    }
+    out_val = static_cast<uint32_t>(v);
+    return true;
+}
+
+static bool is_valid_cli_backend(const std::string& name) {
+    return name == "auto" || name == "pipewire" || name == "pulse" || name == "alsa";
+}
+
+static bool is_self_sink_name(const std::string& name) {
+    return name == "crossfeed" || name == "crossfeed_sink" ||
+           name == "Crossfeed" || name == "crossfeed-dsp";
+}
+
+static bool is_valid_cli_device(const std::string& value) {
+    if (value.empty() || value.length() > 256) return false;
+    for (char c : value) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\' || std::iscntrl(u)) return false;
+        if (!std::isalnum(u) && c != '_' && c != '-' && c != '.' && c != ':' && c != ',' && c != ' ')
+            return false;
+    }
+    return true;
+}
+
+static bool has_ipc_error(const std::string& resp) {
+    protocol::Json doc;
+    if (protocol::parse(resp, doc) && doc.type == protocol::Json::Type::Object) {
+        return doc.find("error") != nullptr;
+    }
+    return resp.find("\"error\"") != std::string::npos;
 }
 
 static void print_help(const char* prog) {
@@ -126,90 +155,109 @@ static void print_help(const char* prog) {
               << "  --json            Output status in JSON format\n";
 }
 
-static int cmd_run(int argc, char** argv) {
-    ConfigState config;
-    Config::load_state(config);
-
+static bool parse_run_args(int argc, char** argv, ConfigState& config) {
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--backend") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
             config.backend = argv[++i];
+            if (!is_valid_cli_backend(config.backend)) {
+                std::cerr << "[crossfeed] Error: Unknown backend '" << config.backend
+                          << "' (expected auto, pipewire, pulse, or alsa).\n";
+                return false;
+            }
         } else if (arg == "--target") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
             config.target_sink = argv[++i];
+            if (config.target_sink.empty()) config.target_sink = "auto";
+            if (!is_valid_cli_device(config.target_sink) || is_self_sink_name(config.target_sink)) {
+                std::cerr << "[crossfeed] Error: Invalid target sink '" << config.target_sink << "'.\n";
+                return false;
+            }
         } else if (arg == "--alsa-in") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
             config.alsa_in_device = argv[++i];
-            if (config.alsa_in_device.empty()) {
-                std::cerr << "[crossfeed] Error: Option " << arg << " requires a non-empty device name.\n";
-                return 1;
+            if (!is_valid_cli_device(config.alsa_in_device)) {
+                std::cerr << "[crossfeed] Error: Option " << arg << " requires a valid non-empty device name.\n";
+                return false;
             }
         } else if (arg == "--level") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
-            if (!parse_cli_float(arg, argv[++i], config.level_db)) return 1;
+            if (!parse_cli_float(arg, argv[++i], config.level_db)) return false;
         } else if (arg == "--freq") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
-            if (!parse_cli_float(arg, argv[++i], config.freq_hz)) return 1;
+            if (!parse_cli_float(arg, argv[++i], config.freq_hz)) return false;
         } else if (arg == "--delay") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
-            if (!parse_cli_float(arg, argv[++i], config.delay_us)) return 1;
+            if (!parse_cli_float(arg, argv[++i], config.delay_us)) return false;
         } else if (arg == "--preamp") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
-            if (!parse_cli_float(arg, argv[++i], config.preamp_db)) return 1;
+            if (!parse_cli_float(arg, argv[++i], config.preamp_db)) return false;
         } else if (arg == "--limiter") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
             const std::string value = argv[++i];
             if (value != "0" && value != "1") {
                 std::cerr << "[crossfeed] Error: Invalid boolean value for " << arg << ": '" << value << "' (expected 0 or 1)\n";
-                return 1;
+                return false;
             }
             config.limiter = (value == "1");
         } else if (arg == "--rate") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
-            if (!parse_cli_uint(arg, argv[++i], config.sample_rate)) return 1;
+            if (!parse_cli_uint(arg, argv[++i], config.sample_rate)) return false;
         } else if (arg == "--buffer") {
             if (i + 1 >= argc) {
                 std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
-                return 1;
+                return false;
             }
-            if (!parse_cli_uint(arg, argv[++i], config.buffer_frames)) return 1;
+            if (!parse_cli_uint(arg, argv[++i], config.buffer_frames)) return false;
         } else if (arg == "--bypass") {
             config.enabled = false;
         } else if (arg == "--enabled") {
             config.enabled = true;
         } else {
             std::cerr << "[crossfeed] Error: Unknown option '" << arg << "'\n";
-            return 1;
+            return false;
         }
     }
+    if (!CrossfeedDSP::valid_sample_rate(static_cast<float>(config.sample_rate)) ||
+        config.buffer_frames == 0 || config.buffer_frames > 65536) {
+        std::cerr << "[crossfeed] Rate must be 8000–192000 Hz and buffer 1–65536 frames.\n";
+        return false;
+    }
+    return true;
+}
+
+static int cmd_run(int argc, char** argv) {
+    ConfigState config;
+    Config::load_state(config);
+    if (!parse_run_args(argc, argv, config)) return 1;
 
     // A second engine would steal the control socket and fight the first one
     // over the null sink's links; refuse instead of stacking instances. This
@@ -230,11 +278,6 @@ static int cmd_run(int argc, char** argv) {
               << "  Preamp: " << config.preamp_db << " dB\n"
               << "  Filter: " << (config.enabled ? "ENABLED" : "BYPASSED") << "\n";
 
-    if (!CrossfeedDSP::valid_sample_rate(static_cast<float>(config.sample_rate)) ||
-        config.buffer_frames == 0 || config.buffer_frames > 65536) {
-        std::cerr << "[crossfeed] Rate must be 8000–192000 Hz and buffer 1–65536 frames.\n";
-        return 1;
-    }
     ShutdownSignals signals;
     CrossfeedDSP dsp;
     if (!dsp.set_all_params(static_cast<float>(config.sample_rate), config.level_db, config.freq_hz,
@@ -286,6 +329,10 @@ static int cmd_run(int argc, char** argv) {
 }
 
 static int cmd_start(int argc, char** argv) {
+    ConfigState check_cfg;
+    Config::load_state(check_cfg);
+    if (!parse_run_args(argc, argv, check_cfg)) return 1;
+
     std::string resp;
     if (IpcClient::send_command(Config::get_socket_path(), "PING", resp) && resp == "PONG") {
         std::cout << "Crossfeed engine is already running.\n";
@@ -421,7 +468,14 @@ static int cmd_toggle() {
                   << "Start it first with: crossfeed start\n";
         return 1;
     }
-    bool enabled = resp.find("\"enabled\": true") != std::string::npos;
+    if (has_ipc_error(resp)) {
+        std::cerr << resp << "\n";
+        return 1;
+    }
+    protocol::Json doc;
+    const bool enabled = (protocol::parse(resp, doc) && doc.type == protocol::Json::Type::Object)
+        ? doc.flag("enabled", false)
+        : (resp.find("\"enabled\": true") != std::string::npos);
     std::cout << "Crossfeed: " << (enabled ? "ON" : "OFF (Bypassed)") << "\n";
     return 0;
 }
@@ -431,6 +485,10 @@ static int cmd_set_enabled(bool enabled) {
     std::string resp;
     if (!IpcClient::send_command(Config::get_socket_path(), cmd, resp)) {
         std::cerr << "Error: Crossfeed engine is not running.\n";
+        return 1;
+    }
+    if (has_ipc_error(resp)) {
+        std::cerr << resp << "\n";
         return 1;
     }
     std::cout << "Crossfeed: " << (enabled ? "ON" : "OFF (Bypassed)") << "\n";
@@ -466,8 +524,12 @@ static int cmd_set(int argc, char** argv) {
             if (!parse_cli_float(arg, argv[++i], val)) return 1;
             cmd += " delay=" + std::string(argv[i]);
         } else if (arg == "--preamp") {
+            if (i + 1 >= argc) {
+                std::cerr << "[crossfeed] Error: Option " << arg << " requires an argument.\n";
+                return 1;
+            }
             float value;
-            if (i + 1 >= argc || !parse_cli_float(arg, argv[++i], value)) return 1;
+            if (!parse_cli_float(arg, argv[++i], value)) return 1;
             cmd += " preamp=" + std::string(argv[i]);
         } else if (arg == "--limiter") {
             if (i + 1 >= argc) {
@@ -506,7 +568,7 @@ static int cmd_set(int argc, char** argv) {
         std::cerr << "Error: Crossfeed engine is not running.\n";
         return 1;
     }
-    if (resp.find("\"error\"") != std::string::npos) { std::cerr << resp << "\n"; return 1; }
+    if (has_ipc_error(resp)) { std::cerr << resp << "\n"; return 1; }
     std::cout << "Settings applied successfully.\n";
     return cmd_status(false);
 }
@@ -542,6 +604,10 @@ static int cmd_preset(int argc, char** argv) {
         cmd_presets();
         return 1;
     }
+    if (argc > 3) {
+        std::cerr << "Usage: crossfeed preset <name>\n";
+        return 1;
+    }
     std::string name = argv[2];
     std::vector<UserPreset> saved;
     std::string library_error;
@@ -555,7 +621,7 @@ static int cmd_preset(int argc, char** argv) {
                 << " preamp=" << p.preamp_db << " limiter=" << int(p.limiter);
         std::string response;
         if (IpcClient::send_command(Config::get_socket_path(), command.str(), response)) {
-            if (response.find("\"error\"") != std::string::npos) { std::cerr << response << '\n'; return 1; }
+            if (has_ipc_error(response)) { std::cerr << response << '\n'; return 1; }
             return cmd_status(false);
         }
         ConfigState cfg;
@@ -578,7 +644,7 @@ static int cmd_preset(int argc, char** argv) {
 
     std::string resp;
     if (IpcClient::send_command(Config::get_socket_path(), "PRESET " + std::string(p->id), resp)) {
-        if (resp.find("\"error\"") != std::string::npos) {
+        if (has_ipc_error(resp)) {
             std::cerr << resp << "\n";
             return 1;
         }
@@ -637,14 +703,19 @@ static int cmd_sinks(bool json_output = false) {
 }
 
 static int cmd_target(int argc, char** argv) {
-    if (argc < 3) {
+    if (argc != 3) {
         std::cerr << "Usage: crossfeed target <sink_name|auto>\n";
         return 1;
     }
     std::string target = argv[2];
+    if (target.empty()) target = "auto";
+    if (!is_valid_cli_device(target) || is_self_sink_name(target)) {
+        std::cerr << "[crossfeed] Error: Invalid target output '" << target << "'.\n";
+        return 1;
+    }
     std::string resp;
     if (IpcClient::send_command(Config::get_socket_path(), "TARGET " + target, resp)) {
-        if (resp.find("\"error\"") != std::string::npos) {
+        if (has_ipc_error(resp)) {
             std::cerr << resp << "\n";
             return 1;
         }
@@ -705,7 +776,7 @@ static int cmd_exclude(const std::string& name, bool exclude) {
         std::cerr << "Crossfeed engine is not running.\n";
         return 1;
     }
-    if (resp.find("\"error\"") != std::string::npos) {
+    if (has_ipc_error(resp)) {
         std::cerr << resp << "\n";
         return 1;
     }
@@ -832,8 +903,15 @@ int main(int argc, char** argv) {
     } else if (cmd == "start" || cmd == "--daemon") {
         return cmd_start(argc, argv);
     } else if (cmd == "stop") {
+        if (argc > 2) {
+            std::cerr << "Usage: crossfeed stop\n";
+            return 1;
+        }
         return cmd_stop();
     } else if (cmd == "restart") {
+        ConfigState check_cfg;
+        Config::load_state(check_cfg);
+        if (!parse_run_args(argc, argv, check_cfg)) return 1;
         cmd_stop();
         std::string ping_resp;
         for (int i = 0; i < 30; ++i) {
@@ -845,30 +923,47 @@ int main(int argc, char** argv) {
         usleep(100000);
         return cmd_start(argc, argv);
     } else if (cmd == "status") {
-        bool json = (argc > 2 && std::string(argv[2]) == "--json");
+        if (argc > 3 || (argc == 3 && std::string(argv[2]) != "--json")) {
+            std::cerr << "Usage: crossfeed status [--json]\n";
+            return 1;
+        }
+        bool json = (argc == 3);
         return cmd_status(json);
     } else if (cmd == "toggle") {
+        if (argc > 2) { std::cerr << "Usage: crossfeed toggle\n"; return 1; }
         return cmd_toggle();
     } else if (cmd == "on") {
+        if (argc > 2) { std::cerr << "Usage: crossfeed on\n"; return 1; }
         return cmd_set_enabled(true);
     } else if (cmd == "off") {
+        if (argc > 2) { std::cerr << "Usage: crossfeed off\n"; return 1; }
         return cmd_set_enabled(false);
     } else if (cmd == "presets") {
+        if (argc > 2) { std::cerr << "Usage: crossfeed presets\n"; return 1; }
         return cmd_presets();
     } else if (cmd == "preset") {
         return cmd_preset(argc, argv);
     } else if (cmd == "sinks") {
-        return cmd_sinks(argc > 2 && std::string(argv[2]) == "--json");
+        if (argc > 3 || (argc == 3 && std::string(argv[2]) != "--json")) {
+            std::cerr << "Usage: crossfeed sinks [--json]\n";
+            return 1;
+        }
+        return cmd_sinks(argc == 3);
     } else if (cmd == "install-service") {
+        if (argc > 2) { std::cerr << "Usage: crossfeed install-service\n"; return 1; }
         return cmd_service(true);
     } else if (cmd == "uninstall-service") {
+        if (argc > 2) { std::cerr << "Usage: crossfeed uninstall-service\n"; return 1; }
         return cmd_service(false);
     } else if (cmd == "apps") {
+        if (argc > 2) { std::cerr << "Usage: crossfeed apps\n"; return 1; }
         return cmd_apps();
-    } else if (cmd == "exclude" && argc > 2) {
-        return cmd_exclude(argv[2], true);
-    } else if (cmd == "include" && argc > 2) {
-        return cmd_exclude(argv[2], false);
+    } else if (cmd == "exclude" || cmd == "include") {
+        const bool exclude = (cmd == "exclude");
+        if (argc != 3) {
+            return cmd_exclude("", exclude);
+        }
+        return cmd_exclude(argv[2], exclude);
     } else if (cmd == "target") {
         return cmd_target(argc, argv);
     } else if (cmd == "set") {
@@ -888,7 +983,7 @@ int main(int argc, char** argv) {
             std::cerr << "Crossfeed engine is not running.\n"; return 1;
         }
         std::cout << response << '\n';
-        return response.find("\"error\"") == std::string::npos ? 0 : 1;
+        return has_ipc_error(response) ? 1 : 0;
     } else if (cmd == "upgrade" || cmd == "update") {
         return cmd_update(argc, argv, false);
     } else if (cmd == "check-update" || cmd == "check") {
